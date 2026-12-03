@@ -12,9 +12,9 @@ export class Articles {
     if(this.record?.action==='wechat-rate-limit'&&reader.clientHelper){this.record.action='wechat-client';this.record.restriction=null;this.record.message='已改用电脑微信读取公众号列表。请在电脑微信打开此公众号的主页，再点击“更新获取”；原任务与已有清单保留。';}
     if(this.record){for(const item of this.record.items)if(['reading','queued'].includes(item.status))item.status='interrupted';if(this.record.status==='reading')this.record.status='interrupted';}
   }
-  view(){return {busy:!!this.active,discovery:this.record,library:this.store.list('article').sort((a,b)=>b.savedAt-a.savedAt).map(({blocks,text,images,assets,...a})=>({...a,imageCount:images?.length||0,savedImages:assets?.length||0})),directory:this.directory};}
+  view(){return {busy:!!this.active,discovery:this.record,library:this.store.list('article').sort((a,b)=>b.savedAt-a.savedAt).map(({blocks,text,images,assets,media=[],layout,...a})=>({...a,imageCount:images?.length||0,savedImages:assets?.length||0,mediaCount:media.length,savedMedia:media.filter(m=>m.file).length})),directory:this.directory};}
   get(id){const r=this.store.get('article',id);if(!r)throw Error('文章不存在');return r;}
-  intact(article){return article?.status==='saved'&&['article.json','article.md','article.html','article.txt',...(article.assets||[]).map(a=>a.file)].every(file=>{const target=path.resolve(article.directory,file),relative=path.relative(path.resolve(article.directory),target);return relative&&!relative.startsWith('..')&&!path.isAbsolute(relative)&&fs.existsSync(target)&&fs.statSync(target).size>0;});}
+  intact(article){return article?.status==='saved'&&(article.platform!=='公众号'||article.archiveVersion===1)&&['article.json','article.md','article.html','article.txt',...(article.assets||[]).map(a=>a.file),...(article.media||[]).filter(m=>m.file).map(m=>m.file)].every(file=>{const target=path.resolve(article.directory,file),relative=path.relative(path.resolve(article.directory),target);return relative&&!relative.startsWith('..')&&!path.isAbsolute(relative)&&fs.existsSync(target)&&fs.statSync(target).size>0;});}
   publish(){if(this.record)this.store.put('article-meta','discovery',this.record);this.changed();}
   async run(fn){
     if(this.active)throw Error('文章采集正在进行，请等待或先停止');const controller=this.active=new AbortController();
@@ -68,7 +68,7 @@ export class Articles {
           const article=await this.reader.read(item.url,signal);signal.throwIfAborted();
           checkAuthor(article);
           const identity=articleIdentity(article);Object.assign(article,identity,{title:article.title,...item.nativeKey?{nativeKey:item.nativeKey}: {}});
-          if(!article.title||!Array.isArray(article.blocks)||!article.blocks.length)throw Error('页面没有返回完整文章正文');
+          if(!article.title||!Array.isArray(article.blocks)||(!article.blocks.length&&!article.layout?.media?.length&&!article.layout?.images?.length&&!article.layout?.markup?.includes('<svg')))throw Error('页面没有返回完整文章正文');
           const exists=this.store.get('article',article.id);
           if(this.intact(exists)){Object.assign(item,{status:'saved',savedId:exists.id,title:exists.title,author:exists.author,publishedAt:exists.publishedAt});continue;}
           const saved=await this.save(article,signal);signal.throwIfAborted();this.store.put('article',saved.id,saved);this.store.flush();Object.assign(item,{savedId:saved.id,title:saved.title,author:saved.author,status:saved.status,error:saved.failures.map(f=>f.error).join('；')});
@@ -84,7 +84,27 @@ export class Articles {
     try {
       const images=[...new Set(article.images||[])];if(images.length>100)throw Error('文章图片超过单篇 100 张上限，未标记为完整保存');let total=0;
       for(const url of images){signal.throwIfAborted();try{const image=await this.reader.image(url,signal);signal.throwIfAborted();total+=image.bytes.length;if(total>150*1024*1024)throw Error('单篇图片总大小超过 150 MB');const file=`images/${String(assets.length+1).padStart(3,'0')}.${image.ext}`;if(!/^(png|jpg|gif|webp)$/.test(image.ext))throw Error('不支持的图片格式');fs.writeFileSync(path.join(directory,file),image.bytes);assets.push({url,file});}catch(e){signal.throwIfAborted();failures.push({url,error:e.message});}}
-      signal.throwIfAborted();const saved={...article,images,assets,failures,directory,savedAt:Date.now(),status:failures.length?'partial':'saved'},files=articleFiles(saved,assets);
+      const {layout,...metadata}=article;
+      const media=[],downloaded=new Map();
+      for(const entry of layout?.media||[]){
+        signal.throwIfAborted();
+        let file=downloaded.get(entry.source)||null;
+        if(!file && entry.source){
+          try{
+            fs.mkdirSync(path.join(directory,'media'),{recursive:true});
+            const stem='media/'+String(media.length+1).padStart(3,'0');
+            const ext=await this.reader.media(entry,path.join(directory,stem),signal);
+            file=stem+'.'+ext;
+            downloaded.set(entry.source,file);
+          }catch(e){signal.throwIfAborted();failures.push({error:entry.label+'未保存：'+e.message});}
+        }else if(!file && entry.label!=='小程序'){
+          failures.push({error:entry.label+'需在原文中播放'});
+        }
+        media.push({label:entry.label,poster:entry.poster,file});
+      }
+      signal.throwIfAborted();
+      const saved={...metadata,media,images,assets,failures,directory,savedAt:Date.now(),status:failures.length?'partial':'saved'};
+      const files=articleFiles(saved,assets,layout);
       fs.writeFileSync(path.join(directory,'article.md'),files.markdown);fs.writeFileSync(path.join(directory,'article.html'),files.html);fs.writeFileSync(path.join(directory,'article.txt'),files.text);fs.writeFileSync(path.join(directory,'article.json'),JSON.stringify(saved,null,2));return saved;
     }catch(e){const relative=path.relative(path.resolve(this.directory),path.resolve(directory));if(relative&&!relative.startsWith('..')&&!path.isAbsolute(relative))fs.rmSync(directory,{recursive:true,force:true});throw e;}
   }

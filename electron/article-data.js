@@ -78,11 +78,34 @@ export function imageURL(value){
 }
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const md=value=>esc(value).replace(/([\\`*_{}\[\]])/g,'\\$1');
-export function articleFiles(article,assets){
+function offlinePage(article, layout, byURL) {
+  const source = esc(article.url);
+  const localImage = index => byURL.get(layout.images[Number(index)]);
+  const css = [];
+  const body = layout.markup.replace(/<template data-local-media="(\d+)"><\/template>|<[a-z][^<>]*>/gi,(tag,mediaIndex)=>{
+    if (mediaIndex !== undefined) {
+      const media = article.media[Number(mediaIndex)];
+      const poster = localImage(media.poster);
+      if (media.file) {
+        const player = media.label === '音频' ? 'audio' : 'video';
+        return `<${player} controls preload="metadata" src="${esc(media.file)}"${poster && player==='video' ? ' poster="'+esc(poster)+'"' : ''}></${player}>`;
+      }
+      return `<a class="online" href="${source}">${poster ? '<img src="'+esc(poster)+'" alt="封面">' : ''}打开原文${media.label==='小程序'?'查看小程序':'播放'+esc(media.label)}</a>`;
+    }
+    return tag.replace(/ data-local-img="(\d+)"/g,(_,i)=>localImage(i)?` src="${esc(localImage(i))}"`:'')
+      .replace(/ data-local-bg="(\d+)"/g,(attr,i)=>{
+        if(!localImage(i))return '';
+        css.push(`[data-local-bg="${i}"]{background-image:url("${localImage(i)}")!important}`);
+        return attr;
+      });
+  });
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${esc(article.title)}</title><style>*{box-sizing:border-box}body{max-width:740px;margin:auto;padding:32px 18px;color:#222;font:17px/1.7 system-ui;overflow-wrap:anywhere}h1{font-size:1.55em;line-height:1.4}header{color:#667;margin-bottom:2em}img,svg,video{max-width:100%}video{display:block;width:100%;height:auto}audio{max-width:100%}.online{display:block;padding:.7em;background:#f4f6f8}.online img{display:block;max-height:240px}article{overflow-x:auto}${[...new Set(css)].join('')}</style></head><body><h1>${esc(article.title)}</h1><header>${esc(article.author)} · ${esc(article.publishedAt)} · <a href="${source}">查看原文</a></header><article>${body}</article></body></html>`;
+}
+export function articleFiles(article,assets,layout){
   const byURL=new Map(assets.map(a=>[a.url,a.file]));
   const blocks=article.blocks||[],heading=`# ${md(article.title)}\n\n作者：${md(article.author||'未公开')}\n\n发布时间：${md(article.publishedAt||'未公开')}\n\n原文：${article.url}\n\n`;
   const text=blocks.map(b=>b.type==='image'?`[图片] ${b.url}`:b.text).join('\n\n');
   const markdown=heading+blocks.map(b=>b.type==='image'?(byURL.has(b.url)?`![](./${byURL.get(b.url)})`:`[图片未下载：${md(b.url)}]`):md(b.text)).join('\n\n');
-  const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${esc(article.title)}</title><style>body{font:18px/1.9 system-ui;max-width:850px;margin:40px auto;padding:20px;color:#182235}img{max-width:100%;height:auto}p{white-space:pre-wrap;overflow-wrap:anywhere}header{color:#637083}</style><h1>${esc(article.title)}</h1><header>${esc(article.author||'未公开作者')} · ${esc(article.publishedAt||'未公开日期')}<p>原文：${esc(article.url)}</p></header>${blocks.map(b=>b.type==='image'?(byURL.has(b.url)?`<img alt="文章图片" src="${esc(byURL.get(b.url))}">`:'<p>[图片未下载]</p>'):`<p>${esc(b.text)}</p>`).join('')}</html>`;
+  const html=layout?offlinePage(article,layout,byURL):`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${esc(article.title)}</title><style>body{font:18px/1.9 system-ui;max-width:850px;margin:40px auto;padding:20px;color:#182235}img{max-width:100%;height:auto}p{white-space:pre-wrap;overflow-wrap:anywhere}header{color:#637083}</style><h1>${esc(article.title)}</h1><header>${esc(article.author||'未公开作者')} · ${esc(article.publishedAt||'未公开日期')}<p>原文：${esc(article.url)}</p></header>${blocks.map(b=>b.type==='image'?(byURL.has(b.url)?`<img alt="文章图片" src="${esc(byURL.get(b.url))}">`:'<p>[图片未下载]</p>'):`<p>${esc(b.text)}</p>`).join('')}</html>`;
   return {markdown,html,text:`${article.title}\n${article.author||''}\n${article.url}\n\n${text}`};
 }

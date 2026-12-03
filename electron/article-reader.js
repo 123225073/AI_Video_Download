@@ -1,3 +1,5 @@
+import {captureArticleLayout} from './article-layout.js';
+import {downloadArticleMedia} from './article-media.js';
 import {WechatAccountAccess} from './wechat-account-access.js';
 import {BrowserWindow,session,nativeImage} from 'electron';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -56,8 +58,8 @@ export function renderedArticleList(kind){
 }
 
 export class ArticleReader {
-  constructor(accounts,{externalBrowser,store,clientHelper}={}){
-    this.clientHelper=clientHelper;this.store=store;
+  constructor(accounts,{externalBrowser,store,clientHelper,bin}={}){
+    this.bin=bin;this.clientHelper=clientHelper;this.store=store;
     this.accountAccess=new WechatAccountAccess(store);
     if(externalBrowser){const original=accounts;accounts=Object.create(original);accounts.externalBrowser=externalBrowser;accounts.usesExternal=platform=>platform==='小红书';accounts.active=platform=>original.active(platform);accounts.markVerified=()=>{};accounts.markExpired=()=>{};this.ownedBrowser=externalBrowser;}
     this.accounts=accounts;this.detail=new ContentBrowser(accounts);this.detail.hidden=true;this.search=new ContentBrowser(accounts);this.search.hidden=true;this.profile=new CreatorBrowser(accounts,null);this.window=null;this.actionWindow=null;this.partition='persist:fengsha-articles';
@@ -90,7 +92,12 @@ export class ArticleReader {
     const w=previous||await this.open(url,signal);this.pendingArticle=url;this.actionWindow=w;let article;
     for(let i=0;i<15;i++){
       signal.throwIfAborted();article=await w.webContents.executeJavaScript(`(${renderedArticle.toString()})(${metadataOnly})`);
-      if(!article.error){const parsed=articleURL(article.url),requested=new URL(url);if(parsed.platform!=='公众号'||requested.searchParams.has('__biz')&&requested.searchParams.has('mid')&&articleIdentity(article).id!==articleURL(url).id)throw Error('原文页面身份不匹配');this.pendingArticle=null;return {...article,url:parsed.url};}
+      if(!article.error){const parsed=articleURL(article.url),requested=new URL(url);if(parsed.platform!=='公众号'||requested.searchParams.has('__biz')&&requested.searchParams.has('mid')&&articleIdentity(article).id!==articleURL(url).id)throw Error('原文页面身份不匹配');if(!metadataOnly){
+          const layout=await w.webContents.executeJavaScriptInIsolatedWorld(1001,[{code:`(${captureArticleLayout.toString()})(document.querySelector('#js_content'))`}]);
+          signal.throwIfAborted();
+          Object.assign(article,{layout,archiveVersion:1,images:layout.images,hasEmbeddedMedia:layout.media.length>0});
+        }
+        this.pendingArticle=null;return {...article,url:parsed.url};}
       if(/迁移|删除|验证|无法查看/.test(article.error))break;await delay(400,undefined,{signal});
     }
     if(article?.permanent){this.pendingArticle=null;throw Error(article.error);}this.pendingDocumentURL=w.webContents.getURL();throw needsAction(article?.error||'未取得文章正文，请检查原文窗口');
@@ -198,6 +205,9 @@ export class ArticleReader {
       if(page.needsAction||page.complete||items.size>=limit||!official)break;await w.webContents.executeJavaScript('window.scrollTo(0,document.documentElement.scrollHeight)');await delay(700,undefined,{signal});
     }
     const found=[...items.values()];return {...page,endReached:!!page.complete,complete:page.complete&&items.size<=limit,items:found.slice(0,limit),overflow:official?[]:found.slice(limit),message:page.needsAction?page.message:!official&&mode==='author'?`按公众号名称“${input}”精确筛选搜索索引，不代表完整历史。${items.size?'':page.next?'本页无匹配，可继续下一页。':'索引未收录其他匹配文章。'}`:page.message};
+  }
+  async media(entry, target, signal){
+    return downloadArticleMedia(session.fromPartition(this.partition), this.bin, entry, target, signal);
   }
   async image(value,signal){
     const url=imageURL(value),timeout=AbortSignal.timeout(20000),combined=AbortSignal.any([signal,timeout]);

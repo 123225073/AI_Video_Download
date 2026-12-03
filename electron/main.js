@@ -105,7 +105,7 @@ else {
   if(!testMode) void prepareLiteAppSdkCache().catch(()=>{});
   creators.connection=collectorConnection;wechat.collector=wechatCreators;wechat.connection=collectorConnection;
   contentSearch=new ContentSearch({accounts,creators,userSearch,bilibili:engine.bilibili,wechat:wechatCreators,browser:new ContentBrowser(accounts),store,changed});
-  try{articleStore=await Store.open(path.join(app.getPath('userData'),'文章中心'),{});const articleBrowser=!testMode?new ExternalBrowser({managed:new ManagedBrowser({directory:path.join(app.getPath('userData'),'browser')}),mode:'managed'}):undefined;articles=new Articles({store:articleStore,reader:new ArticleReader(accounts,{externalBrowser:articleBrowser,store:articleStore,clientHelper:(!testMode||process.env.FENGSHA_TEST_NATIVE_ARTICLES==='1')?new WeChatArticleHelper(bin):undefined}),directory:path.join(app.getPath('userData'),'文章中心','文章'),changed});}
+  try{articleStore=await Store.open(path.join(app.getPath('userData'),'文章中心'),{});const articleBrowser=!testMode?new ExternalBrowser({managed:new ManagedBrowser({directory:path.join(app.getPath('userData'),'browser')}),mode:'managed'}):undefined;articles=new Articles({store:articleStore,reader:new ArticleReader(accounts,{bin,externalBrowser:articleBrowser,store:articleStore,clientHelper:(!testMode||process.env.FENGSHA_TEST_NATIVE_ARTICLES==='1')?new WeChatArticleHelper(bin):undefined}),directory:path.join(app.getPath('userData'),'文章中心','文章'),changed});}
   catch(e){articleError='文章资料库未能打开：'+e.message;try{articleStore?.close();}catch{}articleStore=null;}
   handle('articles-start',request=>articleCenter().start(request));
   handle('articles-identify-author',request=>articleCenter().identifyAuthor(request));
@@ -115,6 +115,19 @@ else {
   handle('articles-cancel',()=>articleCenter().cancel());
   handle('articles-show',()=>articleCenter().reader.show());
   handle('articles-get',id=>articleCenter().get(id));
+  handle('articles-read',async id=>{
+    const article=articleCenter().get(id);
+    const file=path.join(article.directory,'article.html');
+    if(!fs.existsSync(file))throw Error('离线网页已移动，请重新保存这篇文章');
+    const reader=new BrowserWindow({parent:win,width:940,height:850,title:article.title,autoHideMenuBar:true,
+      webPreferences:{partition:'article-offline',sandbox:true,contextIsolation:true,nodeIntegration:false,javascript:false,webviewTag:false}});
+    reader.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+    reader.webContents.on('will-navigate',(event,target)=>{
+      event.preventDefault();
+      if(/^https?:\/\//i.test(target))void shell.openExternal(target).catch(()=>{});
+    });
+    try{await reader.loadFile(file);}catch(error){reader.destroy();throw error;}
+  });
   handle('articles-open',async id=>{const error=await shell.openPath(path.join(articleCenter().get(id).directory,'article.html'));if(error)throw Error(error);});
   handle('articles-folder',async id=>{const directory=id?articleCenter().get(id).directory:articles.directory;fs.mkdirSync(directory,{recursive:true});const error=await shell.openPath(directory);if(error)throw Error(error);});
   voice=new VoiceService({store,directory:path.join(app.getPath('userData'),'声音资料'),vault:safeStorage,bin,changed});
