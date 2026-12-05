@@ -1,8 +1,11 @@
-export const commands = ['help', 'version', 'environment', 'inspect', 'creator', 'search', 'notes', 'clone', 'drafts', 'download', 'tasks', 'task', 'media', 'probe', 'accounts', 'service'];
-const values = new Set(['limit', 'indices', 'list', 'record', 'output', 'quality', 'archive', 'timeout', 'id', 'action', 'period', 'from', 'to', 'keyword', 'platform', 'data-dir', 'file']);
+export const commands = ['help', 'version', 'environment', 'inspect', 'creator', 'search', 'notes', 'clone', 'drafts', 'download', 'tasks', 'task', 'media', 'probe', 'accounts', 'service', 'capabilities', 'call', 'articles'];
+const values = new Set(['limit', 'indices', 'list', 'record', 'output', 'quality', 'archive', 'timeout', 'id', 'action', 'period', 'from', 'to', 'keyword', 'platform', 'data-dir', 'file', 'input']);
 const flags = new Set(['json', 'all', 'no-wait', 'force', 'include-unknown', 'include-downloaded', 'continue', 'refresh', 'help']);
 export function usage() {
   return { name: 'fengsha-cli', format: 'JSON', commands: {
+    capabilities:'capabilities [操作名] 查看操作及具名参数',
+    call:'call <操作名> [--input UTF-8参数.json 或 - 从stdin读取]',
+    articles:'articles <文章链接> 或 articles --id 已保存文章ID [--output 导出父目录]；不带参数列出文章库',
     notes:'notes <关键词> --platform 平台 [--limit 50 --from YYYY-MM-DD --to YYYY-MM-DD --include-unknown]；或 notes --record ID --continue',
     clone:'clone --record 搜索记录ID --id 作品ID；克隆单篇为本地可编辑稿',
     drafts:'drafts [--id 克隆稿ID]；查看已保存二创稿与视频文字提取状态',
@@ -33,7 +36,7 @@ export function parseArgs(argv) {
   let command = positional.shift() || 'help';
   if (options.help) command = 'help';
   if (!commands.includes(command)) throw new Error(`未知命令 ${command}`);
-  if (positional.length > 1 || (positional.length && !['inspect', 'creator', 'search', 'notes', 'download', 'service'].includes(command))) throw new Error('位置参数过多；请将分享文案和含空格路径放在引号中');
+  if (positional.length > 1 || (positional.length && !['inspect', 'creator', 'search', 'notes', 'download', 'service', 'capabilities', 'call', 'articles'].includes(command))) throw new Error('位置参数过多；请将分享文案和含空格路径放在引号中');
   for (const name of ['limit', 'timeout']) if (options[name] !== undefined) {
     const n = Number(options[name]); if (!Number.isInteger(n) || n < 1 || n > (name === 'limit' ? 100000 : 86400)) throw new Error(`--${name} 超出允许范围`); options[name] = n;
   }
@@ -50,6 +53,9 @@ export function parseArgs(argv) {
   if (command === 'probe' && !options.file) throw new Error('probe 需要 --file');
   if (command === 'task' && (!options.id || !['pause', 'resume', 'retry', 'cancel'].includes(options.action))) throw new Error('task 需要 --id 与有效 --action');
   if (command === 'service' && positional[0] && positional[0] !== 'stop') throw new Error('service 仅支持 stop');
+  if (command === 'call' && !positional[0]) throw Error('请指定操作名');
+  if (options.input && command !== 'call') throw Error('--input 仅用于 call');
+  if (command === 'articles' && ((options.id && positional[0]) || (options.output && !options.id && !positional[0]))) throw Error('导出时请选择一个链接或文章 ID');
   return { command, source: positional[0], options };
 }
 export function selectItems(items, options) {

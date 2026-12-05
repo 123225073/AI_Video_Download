@@ -11,8 +11,14 @@ export const publicItem = item => Object.fromEntries(['key', 'url', 'platform', 
 const publicTask = t => ({ id: t.id, item: publicItem(t.item), status: t.status, progress: t.progress, message: t.message, error: t.error, filePath: t.filePath, size: t.size, duration: t.duration, createdAt: t.createdAt });
 function publicRecord(r) { const { accountId, ...creator } = r.creator; return { id: r.id, creator, total: r.total, scanned: r.scanned, status: r.status, complete: r.complete, restartRequired: Boolean(r.restartRequired), message: r.message, filters: r.filters, skipped: r.skipped, items: r.items.map(publicItem) }; }
 const failure = (message, code = 'INVALID_ARGUMENT', exitCode = 2) => Object.assign(new Error(message), { code, exitCode });
-export function createAgentHandler({ engine, queue, store, accounts, creators, userSearch, contentSearch, contentStudio, parse, identify, busy, status, stop, creatorChanged }) {
-  return async ({ command, source, options = {}, items }) => {
+export function createAgentHandler({ dispatch, engine, queue, store, accounts, creators, userSearch, contentSearch, contentStudio, parse, identify, busy, status, stop, creatorChanged }) {
+  return async ({ command, source, options = {}, items, input }) => {
+    if (command === 'call') return dispatch(source, input);
+    if (command === 'articles') {
+      if (options.id) return dispatch('articles-path',{id:options.id,...(options.output && {output:options.output})});
+      if (source) return dispatch('articles-export',{url:source,...(options.output && {output:options.output})});
+      return dispatch('articles-list',{});
+    }
     if(command==='notes'){if(busy('parse'))throw failure('正在搜索或二创，请稍后重试','BUSY',1);const r=options.record?await contentSearch.more(options.record):await contentSearch.start(options.platform,source,{limit:options.limit,from:options.from,to:options.to,includeUnknown:options['include-unknown']});const {all,...view}=r;return {...view,partial:['needs-action','interrupted','cancelled'].includes(view.status),items:view.items.map(({bodyComplete,images,text,...i})=>({...i,url:i.url.replace(/([?&])xsec_token=[^&]*&?/g,'$1').replace(/[?&]$/,'')}))};}
     if(command==='clone'){if(busy('parse'))throw failure('正在搜索或二创，请稍后重试','BUSY',1);const d=await contentStudio.clone(options.record,options.id);return {id:d.id,title:d.title,status:d.status,message:d.message};}
     if(command==='drafts'){if(!options.id)return {drafts:contentStudio.list()};const d=contentStudio.get(options.id);return {id:d.id,title:d.title,body:d.body,status:d.status,message:d.message,assets:d.assets.map(a=>({id:a.id,file:a.file,origin:a.origin})),source:{platform:d.source.platform,author:d.source.author}};}
@@ -21,7 +27,7 @@ export function createAgentHandler({ engine, queue, store, accounts, creators, u
     if (command === 'accounts') return { accounts: accounts.list().map(a => ({ id: a.id, platform: a.platform, name: a.name, status: a.status, active: a.active })) };
     if (command === 'tasks') { const tasks = queue.tasks().filter(t => !options.id || t.id === options.id); if (options.id && !tasks.length) throw failure('任务不存在', 'NOT_FOUND'); return { tasks: tasks.map(publicTask), scheduler: queue.scheduler() }; }
     if (command === 'task') { await queue.action(options.id, options.action); return { tasks: queue.tasks().filter(t => t.id === options.id).map(publicTask) }; }
-    if (command === 'media') { const media = queue.media().filter(m => !options.id || m.id === options.id); if (options.id && !media.length) throw failure('媒体不存在', 'NOT_FOUND'); return { media: media.map(m => ({ ...publicItem(m), id: m.id, filePath: m.filePath, size: m.size, duration: m.duration, height: m.height, quality: m.quality, exists: reusableMediaSize(m) > 0 })) }; }
+    if (command === 'media') { const media = queue.media().filter(m => !options.id || m.id === options.id); if (options.id && !media.length) throw failure('媒体不存在', 'NOT_FOUND'); return { media: media.map(m => ({ ...publicItem(m), id: m.id, filePath: m.filePath, size: m.size, duration: m.duration, tags:m.tags || [], height: m.height, quality: m.quality, exists: reusableMediaSize(m) > 0 })) }; }
     if (command === 'probe') return { filePath: options.file, ...(await engine.verify(path.resolve(options.file))) };
     if (command === 'service') { if (source === 'stop') { if (busy()) throw failure('仍有任务或读取操作，后台未停止', 'BUSY', 1); if (!status().background) throw failure('桌面应用正在使用，请通过界面退出', 'GUI_ACTIVE', 1); stop(); return { stopping: true }; } return status(); }
     if (command === 'inspect') {

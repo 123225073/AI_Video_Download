@@ -22,6 +22,7 @@ import {openWeChatChannels} from './wechat-page.js';
 import {WeChatWindowHelper} from './wechat-window-helper.js';
 import {prepareLiteAppSdkCache} from './wechat-liteapp-cache.js';
 import { CollectorConnection } from './collector-connection.js';
+import { desktopDispatcher } from './desktop-cli.js';
 import { createAgentHandler, startAgentServer } from './agent.js';
 import { Bilibili } from './bilibili.js';
 import { bilibiliRequest } from './bilibili-request.js';
@@ -61,7 +62,8 @@ let agentServer, agentIdleTimer;
 const snapshot = () => ({ articles:articles?.view()||{unavailable:articleError}, videoTasks:videoWorkflow?.list()||[], version: app.getVersion(), settings: store.settings(), tasks: queue.tasks(), media: queue.media().map(m => ({ ...m, exists: reusableMediaSize(m) > 0 })), accounts: accounts.list(), environment, parseProgress, creatorProgress: creators?.progress(), scheduler: queue.scheduler(), ai: ai?.all(), voice:voice?.config(), transcriptions: transcriptions?.list() || [], transcriptionFolders: transcriptions?.folders() || [], speechEnvironment: transcriptions?.environment(), collector: wechatCreators?.config(), collectorConnection:collectorConnection?.status(), contentSearch:contentSearch?.view(),commentCollection:comments?.view(),contactBatch:contacts?.viewBatch(), studioProgress:contentStudio?.progress(),contentDraft:contentStudio?.job?.draftId?contentStudio.get(contentStudio.job.draftId):null,sourceNotice:sourceWindows?.notice, contentProgress:voice?.active?{kind:"voice",message:"正在处理豆包声音…"}:contacts?.active?{kind:"contact",message:"正在准备或提交所选用户的私信…"}:comments?.active?{kind:"comments",message:"正在读取评论与公开用户资料…"}:contentSearch?.active?{kind:"search",message:contentSearch.record?.message||"正在读取作品并筛选发布日期…"}:(contentStudio?.active||contentStudio?.remixController)?{kind:"clone",message:"正在克隆、改图或生成发布素材…"}:null, userSearchProgress:userSearch?.active?{platform:userSearch.activePlatform}:null });
 let changedTimer;
 function changed() { if (closing || quitting || changedTimer) return; changedTimer = setTimeout(() => { changedTimer=null;if (!closing && !quitting && win && !win.isDestroyed()) win.webContents.send('fengsha:changed', snapshot()); }, 80); }
-function handle(name, callback) { ipcMain.handle(`fengsha:${name}`, async (event, ...args) => { if (closing||quitting) return {ok:false,error:'应用正在退出，请等待关闭完成'}; if (event.sender !== win.webContents) return { ok: false, error: '无效请求' }; try { return { ok: true, value: await callback(...args) }; } catch (e) { return { ok: false, code: e.code, error: classifyError(e.message).category === 'unknown' ? safeLog(e.message) : classifyError(e.message).message }; } }); }
+const businessHandlers = new Map();
+function handle(name, callback) { businessHandlers.set(name,callback); ipcMain.handle(`fengsha:${name}`, async (event, ...args) => { if (closing||quitting) return {ok:false,error:'应用正在退出，请等待关闭完成'}; if (event.sender !== win.webContents) return { ok: false, error: '无效请求' }; try { return { ok: true, value: await callback(...args) }; } catch (e) { return { ok: false, code: e.code, error: classifyError(e.message).category === 'unknown' ? safeLog(e.message) : classifyError(e.message).message }; } }); }
 function mediaById(id) { const m = store.get('media', id); if (!m) throw new Error('媒体记录不存在'); return m; }
 
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -145,7 +147,7 @@ else {
     return comments.select(id);
   });
   handle('comments-show',()=>comments.show());
-  handle('comments-export',async id=>{const r=comments.record?.id===id?comments.record:store.get('comment-collection',id);if(!r)throw new Error('评论资料不存在');const directory=path.join(app.getPath('userData'),'评论资料');fs.mkdirSync(directory,{recursive:true});const file=path.join(directory,r.id+'.json');const {busy,canContinue,...publicRecord}=comments.view(r);fs.writeFileSync(file,JSON.stringify(publicRecord,null,2));await shell.openPath(directory);return {file};});
+  handle('comments-export',async (id,openFolder=true)=>{const r=comments.record?.id===id?comments.record:store.get('comment-collection',id);if(!r)throw new Error('评论资料不存在');const directory=path.join(app.getPath('userData'),'评论资料');fs.mkdirSync(directory,{recursive:true});const file=path.join(directory,r.id+'.json');const {busy,canContinue,...publicRecord}=comments.view(r);fs.writeFileSync(file,JSON.stringify(publicRecord,null,2));if(openFolder)await shell.openPath(directory);return {file};});
   handle('contact-prepare',(collectionId,userId,accountId,text,commentId)=>{if(comments.active||contentSearch.active||contentStudio.active||contentStudio.remixController)throw new Error('请等待采集或二创完成');return contacts.prepare(collectionId,userId,accountId,text,commentId);});
   handle('contact-send',id=>contacts.send(id));
   handle('contact-batch-preview',(collectionId,userIds,accountId,text,interval)=>{if(comments.active||contentSearch.active||contentStudio.active||contentStudio.remixController)throw new Error('请等待采集或二创完成');return contacts.previewBatch(collectionId,userIds,accountId,text,interval);});
@@ -320,10 +322,12 @@ else {
   if (testMode) globalThis.fengshaTest = { articles, articleStore, videoWorkflow, store, queue, engine, creators, userSearch, contentSearch, contentStudio, contentPublisher, comments, contacts, voice, accounts, ai, transcriptions, wechatCreators, collectorConnection, snapshot, win };
   await win.loadFile(path.join(root, 'dist', 'index.html'));
   const agentBusy = type => type === 'parse' ? Boolean(voice.active || parseProgress || userSearch.active || contentSearch.active || (contentStudio.active||contentStudio.remixController||comments.active||contacts.active)) : Boolean(workInProgress() || [userSearch.browser.window,contentSearch.browser.window,contentStudio.browser.window,comments.browser.window,contacts.browser.window,contentPublisher.window].some(w=>w&&!w.isDestroyed()) || queue.tasks().some(t => ['queued', 'retry-wait'].includes(t.status)) || (agentServer?.active || 0) > 1);
-  agentServer = await startAgentServer(app.getPath('userData'), createAgentHandler({ engine, queue, store, accounts, creators, userSearch, contentSearch, contentStudio, parse: parseLinks,
+  const dispatch = desktopDispatcher({handlers:businessHandlers, articleCenter, transcriptions, contentStudio, contentPublisher,
+    store, ai, voice, voiceIdle, collectorConnection, engine, mediaById, changed});
+  agentServer = await startAgentServer(app.getPath('userData'), createAgentHandler({ dispatch, engine, queue, store, accounts, creators, userSearch, contentSearch, contentStudio, parse: parseLinks,
     identify: source => { searchNotBusy(); if (parseProgress) throw new Error('正在识别视频，请稍后识别博主'); const urls = linksFromText(source); if (urls.length !== 1) throw new Error('请提供一个视频或主页链接'); return creators.identify(urls[0]); },
     busy: agentBusy, creatorChanged: record => { if (win && !win.isDestroyed()) win.webContents.send('fengsha:creator-changed', record); }, status: () => ({ version: app.getVersion(), pid: process.pid, background: !win.isVisible(), dataDirectory: app.getPath('userData'), activeTasks: queue.active.size }), stop: () => setTimeout(() => app.quit(), 100) }));
-  agentIdleTimer = setInterval(() => { if (background && !win.isVisible() && !agentBusy() && !agentServer.active && Date.now() - agentServer.lastUsed > 30000) app.quit(); }, 1000);
+  agentIdleTimer = setInterval(() => { if (background && !win.isVisible() && !BrowserWindow.getAllWindows().some(w => w.isVisible()) && !agentBusy() && !agentServer.active && Date.now() - agentServer.lastUsed > 30000) app.quit(); }, 1000);
   agentIdleTimer.unref();
   if (testMode) { globalThis.fengshaTest.ready=true; console.error('FENGSHA_BOOT: renderer'); }
   void engine.environment().then(value => { environment = value; changed(); }); queue.pump();

@@ -1,8 +1,40 @@
-# CLI 与 Agent 使用说明（0.5.1）
+# CLI 与 Agent 使用说明（0.9.8）
 
 Agent 可以直接调用命令识别视频、读取作者作品、下载视频，并取得本地文件路径与媒体信息。所有命令默认输出一个 JSON 对象，退出码标识成功、参数错误、超时或部分失败。
 
 ![Agent 调用流程](images/agent-flow.svg)
+
+## Agent 快速调用（0.9.8）
+
+安装后，在程序目录运行下列命令。每条命令向标准输出写一个 JSON 对象。Agent 可直接启动随安装包提供的 Node，传入参数数组。中文、多行正文或 API 配置建议用 UTF-8 JSON 文件或标准输入传递。
+
+```powershell
+.\fengsha-cli.cmd capabilities
+.\fengsha-cli.cmd capabilities articles-collect
+.\fengsha-cli.cmd articles 'https://mp.weixin.qq.com/s/文章标识' --output 'D:\文章归档'
+.\fengsha-cli.cmd articles
+.\fengsha-cli.cmd articles --id 已保存文章ID --output 'D:\离线阅读'
+.\fengsha-cli.cmd call transcription-start --input 'D:\请求\转录.json'
+```
+
+**离线公众号网页**　直接传入一篇文章链接即可识别并保存。成功后打开 `data.html` 指向的文件。正文保留原版布局，图片和已取得的视频、音频按相对路径放在原位置。请连同整个 `data.directory` 文件夹复制。省略 `--output` 时返回文章库内的路径，指定时在目标父目录创建独立副本。已有归档可通过 ID 离线导出。资源缺失会返回已有文件、`failures` 或 `missing`，退出码为 4。需要微信验证时看 `status`、`message` 及逐篇 `error`。
+
+**批量文章**　用 `call articles-start` 传入 `{"request":{"mode":"links","platform":"公众号","input":"链接1\n链接2"}}`。按返回的 `recordId` 和 `items[].id` 用 `call articles-collect` 提交 `{"recordId":"本次清单ID","ids":["选中的文章ID"]}`。按作者或关键词获取清单时，`mode` 使用 `author` 或 `search`，并可指定 `limit`（1–100）。`articles-more` 继续当前清单，`articles-list` 查询保存结果与 `savedId`。作者身份、平台限流或登录要求会反映在返回状态中。
+
+**发现与调用**　`capabilities` 列出本版本支持的操作名、参数名、类型和必填状态。`call 操作名 --input 参数.json` 使用具名参数，`--input -` 从标准输入读 JSON；无参数时直接 `call 操作名`。单个对象通常直接在 `data` 中，数组、空值和标量放在 `data.value`。查询后台操作时使用同一个 `--data-dir`。退出码 0 表示命令已返回；已排队任务以任务详情的最终状态为准。超时后先查任务或历史，再决定是否重试。
+
+| 桌面功能 | Agent 操作与结果 |
+| --- | --- |
+| 博主、作品、评论 | 现有 `creator`、`search`、`notes` 继续可用。`user-search-*`、`creator-*` 和 `content-*` 支持翻页、状态和取消。`comments-start` 接收作品搜索的 recordId、itemId；`comments-history/select/more/export` 分别用于历史、切换、续读和本地 JSON 文件。实际操作名见 capabilities。 |
+| 私信 | `contact-prepare` 按评论记录、用户、发送账号和正文准备，返回记录 ID 后才能 `contact-send`。批量使用 `contact-batch-preview` 和 `contact-batch-send`。发送前核对返回的对象和正文。 |
+| 稿件和视频二创 | `content-clone`、`content-draft-get/save`、`content-assets-add`、`content-image-edit`、`content-remix`、`content-render-video`、`content-export`。保存稿件的 value 包含读取时的 revision、title、body、tags、visibility 和 assetIds。导出返回实际目录。 |
+| 转录与翻译 | `transcription-start` 的 request 可传 text、url、mediaId 或 inputId。示例参数为 `{"request":{"text":"要整理的文稿","title":"会议记录"}}`。本地文件先用 `transcription-choose` 传 file，使用返回的 id 作为 inputId。用 `transcription-get` 查询到 ready 后，向 `transcription-export` 传 id、format、output。可用 txt、md、srt 等格式，需给出新文件路径。翻译示例为 `{"id":"转录ID","action":"translate","options":{"languages":["en"]}}`，通过 `transcription-action` 提交。 |
+| 视频工作流 | `video-start` 用 request.url、mediaId 或 inputId 开始，`video-list/get` 查询，`video-action` 处理 cancel、resume、correct、accept-correction、rewrite、article、article-images 等步骤。保存和确认操作需带上当前任务、稿件及校正版本信息。 |
+| AI 和配音 | `ai-config/models/save/test` 管理模型；`voice-config/save/status/clone/preview` 管理声音和试听；`content-voice-review/approve/generate` 使用当前稿件返回的校验值审批配音。外部模型按用户的服务配置计费。 |
+| 发布 | `content-publish-open` 明确稿件、平台、账号和模式。`content-publish-fill` 与 `content-publish-submit` 分开调用，均须传相同的稿件 id 和 accountId。最终结果以官方页面回执为准。 |
+| 账号、设置、资料库 | `accounts` 查账号，`account-add/action` 管理记录，`login` 或 `external-login` 打开官方登录页，`complete-account` 检查登录结果。`settings-get/save` 读写下载设置，`media-tags/relocate` 更新标签或文件位置，`remove-records` 处理指定记录。 |
+
+登录、验证码、账号文件导入及官方发布页面可能需要用户在窗口操作。连接状态可由 `collector-connection-status` 查询。系统证书与代理设置由桌面端处理。命令共用当前 Windows 用户的资料和登录状态。Agent 应在用户授权的账号、收件人、稿件和服务范围内执行发送、发布、删除和付费生成。
 
 ## 1. 选择命令入口
 
@@ -197,6 +229,6 @@ B站 `creator 链接`、`creator --record ID --continue` 和 `creator --record I
 
 `node cli/fengsha.mjs notes 'AI' --platform YouTube --limit 50` 默认最近一个月，可用 --from YYYY-MM-DD、--to YYYY-MM-DD、--include-unknown 修改日期范围。返回搜索记录 ID 及作品 ID；`notes --record 搜索ID --continue` 继续有效游标。
 
-`node cli/fengsha.mjs clone --record 搜索ID --id 作品ID` 克隆原稿；视频文字异步提取，可用 `drafts --id 稿件ID` 读取状态、正文和本机素材路径。`drafts` 列出保存的稿件。CLI 克隆不会自动调用付费图片服务；AI 二创、发布及逐位联系在桌面操作。未确认结果和平台验证应说明原因，不能自动循环重试。
+`node cli/fengsha.mjs clone --record 搜索ID --id 作品ID` 克隆原稿；视频文字异步提取，可用 `drafts --id 稿件ID` 读取状态、正文和本机素材路径。`drafts` 列出保存的稿件。CLI 克隆不会自动调用付费图片服务；AI 二创、发布及逐位联系可通过独立的 call 操作发起。未确认结果和平台验证应说明原因，不能自动循环重试。
 
 `notes` 遇到登录验证或未完成读取返回 partial=true、退出码4；不能把等待验证当作零条搜索成功。

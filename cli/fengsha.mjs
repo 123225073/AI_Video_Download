@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { parseArgs, usage } from './options.mjs';
+import { operations, operationArgs } from './operations.mjs';
 import { request } from './protocol.mjs';
 import { storagePaths, prepareDataDirectory } from './storage-paths.mjs';
 
@@ -39,6 +40,28 @@ async function run() {
   if (parsed.command === 'version') {
     const metadata = packaged ? JSON.parse(fs.readFileSync(path.join(root, 'cli', 'version.json'), 'utf8')) : JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
     return { ok: true, data: { name: 'fengsha-cli', version: metadata.version } };
+  }
+  if (parsed.command === 'capabilities') {
+    if (parsed.source && !Object.hasOwn(operations, parsed.source)) throw Object.assign(Error('未知操作'), {code:'INVALID_ARGUMENT',exitCode:2});
+    return {ok:true,data:parsed.source ? {name:parsed.source,parameters:operations[parsed.source]} : {operations}};
+  }
+  if (parsed.command === 'call') {
+    try {
+      let input = {};
+      if (parsed.options.input) {
+        const bytes = fs.readFileSync(parsed.options.input === '-' ? 0 : parsed.options.input);
+        if (bytes.length > 1000000) throw Error('参数文件过大，请分批提交');
+        try { input = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')); }
+        catch { throw Error('参数必须为有效 UTF-8 JSON 对象'); }
+      }
+      operationArgs(parsed.source,input);
+      for (const field of operations[parsed.source]) {
+        if (!input[field.name]) continue;
+        if (field.type === 'path') input[field.name] = path.resolve(input[field.name]);
+        if (field.type === 'files') input[field.name] = input[field.name].map(file => path.resolve(file));
+      }
+      parsed.input = input;
+    } catch (error) { throw Object.assign(error,{code:'INVALID_ARGUMENT',exitCode:2}); }
   }
   directory = path.resolve(parsed.options['data-dir'] || (process.env.FENGSHA_TEST_MODE === '1' && process.env.FENGSHA_TEST_DATA) || defaultDirectory());
   prepareDataDirectory(directory);
