@@ -1,10 +1,10 @@
-# CLI 与 Agent 使用说明（0.9.8）
+# CLI 与 Agent 使用说明（0.9.9）
 
 Agent 可以直接调用命令识别视频、读取作者作品、下载视频，并取得本地文件路径与媒体信息。所有命令默认输出一个 JSON 对象，退出码标识成功、参数错误、超时或部分失败。
 
 ![Agent 调用流程](images/agent-flow.svg)
 
-## Agent 快速调用（0.9.8）
+## Agent 快速调用（0.9.9）
 
 安装后，在程序目录运行下列命令。每条命令向标准输出写一个 JSON 对象。Agent 可直接启动随安装包提供的 Node，传入参数数组。中文、多行正文或 API 配置建议用 UTF-8 JSON 文件或标准输入传递。
 
@@ -20,6 +20,8 @@ Agent 可以直接调用命令识别视频、读取作者作品、下载视频�
 **离线公众号网页**　直接传入一篇文章链接即可识别并保存。成功后打开 `data.html` 指向的文件。正文保留原版布局，图片和已取得的视频、音频按相对路径放在原位置。请连同整个 `data.directory` 文件夹复制。省略 `--output` 时返回文章库内的路径，指定时在目标父目录创建独立副本。已有归档可通过 ID 离线导出。资源缺失会返回已有文件、`failures` 或 `missing`，退出码为 4。需要微信验证时看 `status`、`message` 及逐篇 `error`。
 
 **批量文章**　用 `call articles-start` 传入 `{"request":{"mode":"links","platform":"公众号","input":"链接1\n链接2"}}`。按返回的 `recordId` 和 `items[].id` 用 `call articles-collect` 提交 `{"recordId":"本次清单ID","ids":["选中的文章ID"]}`。按作者或关键词获取清单时，`mode` 使用 `author` 或 `search`，并可指定 `limit`（1–100）。`articles-more` 继续当前清单，`articles-list` 查询保存结果与 `savedId`。作者身份、平台限流或登录要求会反映在返回状态中。
+
+**转录归档**　`call transcription-archive` 接收 `{"id":"转录ID","draft":{"title":"会议记录","summary":"摘要","notes":"备注","tags":"项目,会议"}}`。传入本次要保存的审阅内容，`call transcription-get` 可取回保存结果；`call transcription-unarchive` 传入 id 即可移回待审阅。v0.9.9 起缺少 draft 时在客户端返回参数错误。
 
 **发现与调用**　`capabilities` 列出本版本支持的操作名、参数名、类型和必填状态。`call 操作名 --input 参数.json` 使用具名参数，`--input -` 从标准输入读 JSON；无参数时直接 `call 操作名`。单个对象通常直接在 `data` 中，数组、空值和标量放在 `data.value`。查询后台操作时使用同一个 `--data-dir`。退出码 0 表示命令已返回；已排队任务以任务详情的最终状态为准。超时后先查任务或历史，再决定是否重试。
 

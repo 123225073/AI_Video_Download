@@ -26,7 +26,7 @@ const definitions = {
   'transcription-choose': 'file:path', 'transcription-list': '', 'transcription-folders': '', 'transcription-folder': 'action options:object?',
   'transcription-start': 'request:object', 'transcription-get': 'id', 'transcription-draft': 'id draft:object',
   'transcription-search': 'query all:boolean?', 'transcription-source': 'id', 'transcription-action': 'id action options:object?',
-  'transcription-archive': 'id draft:object?', 'transcription-unarchive': 'id',
+  'transcription-archive': 'id draft:object', 'transcription-unarchive': 'id',
   'transcription-export': 'id format output:path language? variant?',
   'settings-get': '', 'settings-save': 'value:object', 'ai-config': '', 'ai-models': 'kind', 'ai-test': '', 'ai-save': 'kind value:object',
   'account-add': 'platform name', 'account-action': 'id action', 'login': 'id', 'account-import': 'id', 'external-login': 'id',

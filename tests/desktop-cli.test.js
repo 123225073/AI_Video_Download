@@ -13,6 +13,8 @@ test('Agent catalog checks named arguments before opening the desktop service', 
   assert.deepEqual(operationArgs('transcription-search',{query:''}),['',undefined]);
   assert.throws(()=>operationArgs('toString',{}));
   assert.throws(()=>operationArgs('articles-collect',{recordId:'r',ids:'a'}));
+  assert.throws(()=>operationArgs('transcription-archive',{id:'t'}));
+  assert.deepEqual(operationArgs('transcription-archive',{id:'t',draft:{title:'文稿'}}),['t',{title:'文稿'}]);
   assert.throws(()=>operationArgs('content-publish-submit',{id:'d'}));
   assert.throws(()=>operationArgs('articles-more',{recordId:'r',extra:true}));
   assert.throws(()=>parseArgs(['articles','https://example.org','--id','a']));

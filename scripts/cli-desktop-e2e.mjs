@@ -47,6 +47,10 @@ try {
   const output = path.join(directory,'导出结果.txt');
   call('transcription-export',{id:record.id,format:'txt',output});
   assert.equal(fs.readFileSync(output,'utf8').trim(),original);
+  run(['call','transcription-archive','--input','-'],{id:record.id},2);
+  assert.equal(call('transcription-archive',{id:record.id,draft:{title:'验收归档',tags:'CLI',notes:'保留备注'}}).status,'archived');
+  assert.equal(call('transcription-get',{id:record.id}).notes,'保留备注');
+  assert.equal(call('transcription-unarchive',{id:record.id}).status,'ready');
   let article;
   if (process.env.FENGSHA_CLI_ARTICLE_URL) {
     article = run(['articles',process.env.FENGSHA_CLI_ARTICLE_URL,'--output',directory]);
