@@ -30,15 +30,50 @@ export class VideoWorkflow {
     return videoCreativeSource(r,d,t,reference);
   }
   openDraft(draftId){const d=this.studio.get(draftId);if(d.source.type!=='video')throw Error('此稿件属于图文复刻');const existing=this.store.list('video-workflow').find(r=>r.draftId===draftId);if(existing)return this.get(existing.id);if(!d.transcriptionId)return null;const id=randomUUID();this.store.put('video-workflow',id,{id,draftId,transcriptionId:d.transcriptionId,sourceKey:createHash('sha256').update(d.source.url||d.id).digest('hex'),sourceUrl:d.source.url,autoCorrect:false,createdAt:d.createdAt,startedAt:d.extractionStartedAt||d.createdAt,message:d.message});this.store.flush();return this.get(id);}
-  list(){return this.store.list('video-workflow').sort((a,b)=>b.createdAt-a.createdAt).map(r=>{const d=this.get(r.id);return {id:r.id,title:d.title,status:d.status,busy:d.busy,message:d.message,createdAt:r.createdAt};});}
-  get(id){const r=this.record(id),d=this.studio.get(r.draftId),t=this.store.get('transcription',r.transcriptionId),busy=running.has(t?.status)||this.jobs.has(id);const status=busy?t?.status==='correcting'||t?.correctionOnly?'correcting':'processing':r.paused||['cancelled','interrupted'].includes(t?.status)?'interrupted':t?.status==='no-speech'?'no-speech':t?.status==='ai-failed'?'ai-failed':t?.status==='failed'?'failed':t?.transcript&&!t.transcriptPartial?'ready':'interrupted';
+  // The sidebar needs status only. Opening each full draft here would hash
+  // transcripts, read credentials and stat every asset on each progress event.
+  list() {
+    return this.store.list('video-workflow').sort((a,b)=>b.createdAt-a.createdAt).map(r=>{
+      const t=this.store.get('transcription',r.transcriptionId);
+      const title=t?.title||this.store.get('content-draft',r.draftId)?.title;
+      return {id:r.id,createdAt:r.createdAt,title:videoTitle(title),...this.state(r,t).summary};
+    });
+  }
+  state(r,t) {
+    const id=r.id;
+    const busy=running.has(t?.status)||this.jobs.has(id);
+    const status=busy ? (t?.status==='correcting'||t?.correctionOnly?'correcting':'processing')
+      : r.paused||['cancelled','interrupted'].includes(t?.status)?'interrupted'
+      : ['no-speech','ai-failed','failed'].includes(t?.status)?t.status
+      : t?.transcript&&!t.transcriptPartial?'ready':'interrupted';
+    const progress=this.studio.progress();
+    const job=progress?.draftId===r.draftId?progress:null;
+    const articleJob=this.articleJobs.get(id);
+    const articleStatus={completed:'article-ready',interrupted:'article-interrupted',cancelled:'article-interrupted',failed:'article-failed'};
+    const jobStatus=articleJob ? (r.articlePreview?.stage==='images'?'generating-images':'planning-article')
+      : this.mediaJobs.has(id)?'fetching-video'
+      : this.jobs.has(id)?(job?.stage==='rewrite'?'rewriting':'frames')
+      : !busy&&r.lastAction==='article'&&r.articlePreview?.status?(articleStatus[r.articlePreview.status]||status):status;
+    const candidate=t?.correctionCandidate;
+    const reviewPending=!!candidate?.contentComplete&&!!candidate.correctionValidated&&!candidate.manualAccepted&&!candidate.supersededAt&&
+      !!(candidate.verification?.numbersChanged||candidate.reason==='CORRECTION_NUMBERS_CHANGED');
+    const message=articleJob?r.articlePreview?.label||'正在将视频整理为图文'
+      : this.mediaJobs.has(id)?'正在按需取得原视频，已有文稿保留'
+      : this.jobs.has(id)?job?.label||'正在处理视频'
+      : busy?t?.message||'正在处理视频'
+      : r.lastAction==='article'||r.paused?r.message
+      : status==='failed'||status==='interrupted'?t?.message||r.message
+      : r.correctedApplied?r.message:t?.message||r.message||'任务已中断，可继续';
+    return {job,articleJob,reviewPending,summary:{status:jobStatus==='ready'&&reviewPending?'correction-review':jobStatus,busy,message}};
+  }
+  get(id){const r=this.record(id),d=this.studio.get(r.draftId),t=this.store.get('transcription',r.transcriptionId);
+    const {job,articleJob,reviewPending,summary}=this.state(r,t),{busy}=summary;
     const file=[d.originalVideoFile,t?.sourceFile,t?.source?.file].find(f=>f&&fs.existsSync(f)&&/\.(mp4|mkv|mov|webm)$/i.test(f)),hasVideo=!!file;
-    const job=this.studio.progress()?.draftId===d.id?this.studio.progress():null,articleJob=this.articleJobs.get(id),jobStatus=articleJob?r.articlePreview?.stage==='images'?'generating-images':'planning-article':this.mediaJobs.has(id)?'fetching-video':this.jobs.has(id)?job?.stage==='rewrite'?'rewriting':'frames':!busy&&r.lastAction==='article'&&r.articlePreview?.status?({'completed':'article-ready','interrupted':'article-interrupted','cancelled':'article-interrupted','failed':'article-failed'}[r.articlePreview.status]||status):status;
     const output=r.article?.draftId?this.store.get('content-draft',r.article.draftId):null;
     const article=r.article?{...r.article,title:output?.title??r.article.title,body:output?.body??r.article.body,bodyEdited:!!output&&output.body!==r.article.body,pages:r.article.pages.map(p=>({...p,imageCurrent:!!p.imageAssetId&&!!output?.assets?.some(a=>a.id===p.imageAssetId&&a.file&&fs.existsSync(a.file))&&p.generatedPromptHash===promptHash(r.article.imageStyle,p.generationPrompt),preview:p.imageAssetId?`fengsha-media://draft-${r.article.draftId}/${p.imageAssetId}`:null}))}:null;
-    const reviewPending=!!t?.correctionCandidate?.contentComplete&&!!t.correctionCandidate.correctionValidated&&!t.correctionCandidate.manualAccepted&&!t.correctionCandidate.supersededAt&&!!(t.correctionCandidate.verification?.numbersChanged||t.correctionCandidate.reason==='CORRECTION_NUMBERS_CHANGED');const correctedHash=t?.correctedTranscript?textHash(t.correctedTranscript):null,correctionReady=!reviewPending&&!!correctedHash&&!t.transcriptPartial&&(!t.correctionSourceHash||t.correctionSourceHash===textHash(t.transcript));const rewriteStale=!!d.body&&d.body!==t?.correctedTranscript&&r.rewriteSourceHash!==correctedHash;
+    const correctedHash=t?.correctedTranscript?textHash(t.correctedTranscript):null,correctionReady=!reviewPending&&!!correctedHash&&!t.transcriptPartial&&(!t.correctionSourceHash||t.correctionSourceHash===textHash(t.transcript));const rewriteStale=!!d.body&&d.body!==t?.correctedTranscript&&r.rewriteSourceHash!==correctedHash;
     const correctionState=t&&this.transcriptions.get?this.transcriptions.get(r.transcriptionId):t;
-    return {...r,article,correctionReady,correctedHash,rewriteStale,currentSourceHash:correctionState?.currentSourceHash||textHash(t?.transcript),candidateHash:correctionState?.candidateHash,correctedCandidateHash:correctionState?.correctedCandidateHash,title:videoTitle(t?.title||d.title),status:jobStatus==='ready'&&reviewPending?'correction-review':jobStatus,busy,message:articleJob?r.articlePreview?.label||'正在将视频整理为图文':this.mediaJobs.has(id)?'正在按需取得原视频，已有文稿保留':this.jobs.has(id)?job?.label||'正在处理视频':busy?t?.message||'正在处理视频':r.lastAction==='article'||r.paused?r.message:status==='failed'||status==='interrupted'?t?.message||r.message:r.correctedApplied?r.message:t?.message||r.message||'任务已中断，可继续',progress:articleJob?(r.articlePreview?.stage==='images'?70+Math.floor(25*(r.articlePreview.completed||0)/Math.max(1,r.articlePreview.total||1)):45):r.lastAction==='article'?(r.articlePreview?.status==='completed'?100:r.articlePreview?.stage==='images'?70+Math.floor(25*(r.articlePreview.completed||0)/Math.max(1,r.articlePreview.total||1)):45):t?.progress||0,downloadProgress:t?.downloadProgress,description:d.original.description||d.source.text||'',original:t?.transcript||'',partial:!!t?.transcriptPartial,corrected:t?.correctedTranscript||'',correctionPreview:t?.correctionPreview||null,correctionCandidate:t?.correctionCandidate||null,segments:t?.segments||[],body:d.body,draft:d,preview:hasVideo?`fengsha-media://transcript-${r.transcriptionId}/video`:null,hasVideo,startedAt:t?.status==='correcting'?t.correctionStartedAt||r.startedAt:r.startedAt,endedAt:busy?null:r.endedAt||t?.completedAt||t?.updatedAt,job};
+    return {...r,article,correctionReady,correctedHash,rewriteStale,currentSourceHash:correctionState?.currentSourceHash||textHash(t?.transcript),candidateHash:correctionState?.candidateHash,correctedCandidateHash:correctionState?.correctedCandidateHash,title:videoTitle(t?.title||d.title),...summary,progress:articleJob?(r.articlePreview?.stage==='images'?70+Math.floor(25*(r.articlePreview.completed||0)/Math.max(1,r.articlePreview.total||1)):45):r.lastAction==='article'?(r.articlePreview?.status==='completed'?100:r.articlePreview?.stage==='images'?70+Math.floor(25*(r.articlePreview.completed||0)/Math.max(1,r.articlePreview.total||1)):45):t?.progress||0,downloadProgress:t?.downloadProgress,description:d.original.description||d.source.text||'',original:t?.transcript||'',partial:!!t?.transcriptPartial,corrected:t?.correctedTranscript||'',correctionPreview:t?.correctionPreview||null,correctionCandidate:t?.correctionCandidate||null,segments:t?.segments||[],body:d.body,draft:d,preview:hasVideo?`fengsha-media://transcript-${r.transcriptionId}/video`:null,hasVideo,startedAt:t?.status==='correcting'?t.correctionStartedAt||r.startedAt:r.startedAt,endedAt:busy?null:r.endedAt||t?.completedAt||t?.updatedAt,job};
   }
   source(raw){let d=raw.draftId?this.studio.get(raw.draftId):null;let item=d?.source;if(!item&&raw.recordId)item=this.studio.search.item(raw.recordId,raw.itemId).item;
     if(!item&&raw.creatorId){const creator=this.store.get('creator',raw.creatorId);item=creator?.items.find(i=>i.key===raw.itemId||i.id===raw.itemId);if(!item)throw Error('博主作品已不存在，请重新读取列表');item={...item,type:'video'};}
@@ -58,11 +93,62 @@ export class VideoWorkflow {
     if(s.file)d.originalVideoFile=s.file;d.original.description=d.original.description||d.source.text||'';d.transcriptionId=t.id;d.originalTextKind='transcript';d.status='transcribing';d.extractionStartedAt=Date.now();delete d.extractionEndedAt;d.message='视频下载与转录已开始';this.studio.checkpoint(d);
     const record={id,draftId:d.id,transcriptionId:t.id,sourceKey:key,sourceUrl:s.url,autoCorrect:raw.autoCorrect!==false,createdAt:Date.now(),startedAt:Date.now(),message:'已开始独立视频处理'};this.store.put('video-workflow',id,record);this.store.flush();this.changed();return this.get(id);
   }
-  async tick(){if(this.closed||this.ticking)return;this.ticking=true;try{for(const r of this.store.list('video-workflow')){const t=this.store.get('transcription',r.transcriptionId);if(!t)continue;
-    if(t.title){const d=this.studio.get(r.draftId);if(d.original.title!==t.title){if(d.title===d.original.title)d.title=t.title;d.original.title=t.title;d.source.title=t.title;d.revision++;this.studio.checkpoint(d);}}
-    if(t.transcript&&!t.transcriptPartial&&['ready','archived'].includes(t.status)&&r.autoCorrect&&!r.paused&&!r.correctionStarted&&!this.jobs.has(r.id)){r.correctionStarted=true;const c=this.ai.config('text');if(c.hasKey&&c.model){r.message='正在复用原文进行 AI 校对';this.store.put('video-workflow',r.id,r);await this.transcriptions.action(t.id,'correct').catch(e=>{r.message=e.message;});}else r.message='转录已完成。尚未配置文本模型，可稍后单独 AI 校对。';this.store.put('video-workflow',r.id,r);this.store.flush();this.changed();}
-    const latest=this.store.get('transcription',r.transcriptionId);let correctedUsable=false;try{correctedVideoSource(latest);correctedUsable=true;}catch{}if(correctedUsable&&!running.has(latest.status)&&!r.correctedApplied){const d=this.studio.get(r.draftId);if(d.body===latest.transcript||!d.body){d.body=latest.correctedTranscript;d.revision++;this.studio.checkpoint(d);}r.correctedApplied=true;r.message='视频转录与 AI 校对已完成，原文保留，可继续二创';this.store.put('video-workflow',r.id,r);this.store.flush();this.changed();}
-  }}finally{this.ticking=false;}}
+  async tick(){
+    if(this.closed||this.ticking)return;
+    // Take the revision *before* work. A write made during an awaited action
+    // must still trigger the next pass. The first pass always recovers jobs.
+    const revision=this.store.revision&&!this.jobs.size
+      ? ['video-workflow','transcription','content-draft','ai-config'].map(kind=>this.store.revision(kind)).join(':') : null;
+    if(revision!==null&&revision===this.lastTick)return;
+    this.ticking=true;
+    try {
+      for(let r of this.store.list('video-workflow')) {
+        let t=this.store.get('transcription',r.transcriptionId);
+        if(!t)continue;
+        const saved=this.store.get('content-draft',r.draftId);
+        if(!saved)continue;
+        // Only a pending transcript or a title change needs the full draft
+        // and asset checks. Opening a pending draft also reconciles its text.
+        if(saved.status==='transcribing'||(t.title&&saved.original.title!==t.title)) {
+          const d=this.studio.get(r.draftId);
+          if(t.title&&d.original.title!==t.title) {
+            if(d.title===d.original.title)d.title=t.title;
+            d.original.title=t.title;d.source.title=t.title;d.revision++;
+            this.studio.checkpoint(d);
+          }
+        }
+        if(t.transcript&&!t.transcriptPartial&&['ready','archived'].includes(t.status)&&r.autoCorrect&&!r.paused&&!r.correctionStarted&&!this.jobs.has(r.id)) {
+          r.correctionStarted=true;
+          const c=this.ai.config('text');
+          if(c.hasKey&&c.model) {
+            r.message='正在复用原文进行 AI 校对';
+            this.store.put('video-workflow',r.id,r);
+            const sent=r;
+            let failure;
+            try { await this.transcriptions.action(t.id,'correct'); }
+            catch(error) { failure=error.message; }
+            if(this.closed)return;
+            // The user may have stopped the job or saved another revision
+            // during the asynchronous hand-off. Preserve those changes.
+            r=this.store.get('video-workflow',sent.id);
+            if(!r||r.paused||r.transcriptionId!==sent.transcriptionId)continue;
+            if(failure&&r.message===sent.message)r.message=failure;
+            t=this.store.get('transcription',r.transcriptionId);
+          } else r.message='转录已完成。尚未配置文本模型，可稍后单独 AI 校对。';
+          this.store.put('video-workflow',r.id,r);this.store.flush();this.changed();
+        }
+        if(r.correctedApplied||!t?.correctedTranscript||running.has(t.status))continue;
+        try { correctedVideoSource(t); } catch { continue; }
+        const d=this.studio.get(r.draftId);
+        if(d.body===t.transcript||!d.body) {
+          d.body=t.correctedTranscript;d.revision++;this.studio.checkpoint(d);
+        }
+        r.correctedApplied=true;r.message='视频转录与 AI 校对已完成，原文保留，可继续二创';
+        this.store.put('video-workflow',r.id,r);this.store.flush();this.changed();
+      }
+      this.lastTick=revision;
+    }finally{this.ticking=false;}
+  }
   saveArticle(r,result,sourceHash,complete=true,reuseId,preserveEdits=false){
     if(!result.imageStyle||result.pages.some(p=>!p.generationPrompt))result=prepareArticlePrompts(result,r.articleOptions?.style!=='auto'?r.articleOptions?.style:undefined);
     const parent=this.studio.get(r.draftId),previous=reuseId?this.store.get('content-draft',reuseId):null,id=previous?.id||randomUUID(),assets=(result.pages||[]).filter(p=>p.imageFile&&fs.existsSync(p.imageFile)).map(p=>({id:previous?.assets.find(a=>a.pageId===p.id&&a.file===p.imageFile)?.id||randomUUID(),file:p.imageFile,kind:'image',origin:'imported',generatedBy:'video-article',pageId:p.id,prompt:p.imagePrompt}));
@@ -140,5 +226,5 @@ export class VideoWorkflow {
     else if(action==='rewrite'||action==='frames'){if(this.jobs.has(id)||this.get(id).busy)throw Error('正在处理当前视频，请等待或停止');const base=action==='rewrite'?this.creativeSource(r,this.studio.get(r.draftId),this.store.get('transcription',r.transcriptionId),options.reference||'corrected'):null;this.jobs.add(id);try{if(action==='rewrite'){await this.studio.rewrite(r.draftId,options.prompt||'保留原意和表达风格，只做轻微润色',false,{reference:base.reference,correctedHash:base.hash});r.rewriteSourceHash=base.hash;}else await this.studio.videoFrames(r.draftId,this.bin);r.message=action==='frames'?'关键帧已从已有视频提取':'视频二创文案已保存（基于校对稿）';}finally{this.jobs.delete(id);this.changed();}}
     else throw Error('未知视频操作');this.store.put('video-workflow',id,r);this.store.flush();this.changed();return this.get(id);
   }
-  async close(){this.closed=true;clearInterval(this.timer);for(const r of this.store.list('video-workflow'))if(this.get(r.id).busy)await this.action(r.id,'cancel');}
+  async close(){this.closed=true;clearInterval(this.timer);for(const r of this.list())if(r.busy)await this.action(r.id,'cancel');}
 }

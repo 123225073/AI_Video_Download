@@ -59,7 +59,9 @@ async function fixture(t){
 
 test('newly read creator second video has recoverable exact identity even when collector media cache misses',async t=>{
   const f=await fixture(t);
-  assert.equal(f.collector.cached(f.selected),null,'list reading currently does not imply a saved download cache');
+  assert.equal(f.collector.cached(f.selected)?.info.id, f.selected.sourceId);
+  f.collector.invalidate(f.selected);
+  assert.equal(f.collector.cached(f.selected), null, 'simulate an expired media URL after reading the list');
   let source;
   assert.doesNotThrow(()=>{source=f.flow.source({creatorId:f.record.id,itemId:f.selected.key});},'must not label a newly read identified creator video as an irrecoverable old cover-only record');
   assert.equal(source.item.sourceId,f.objects[1].id);

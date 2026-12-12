@@ -30,11 +30,10 @@ export function Sidebar({ page, navigate, running, version, settings, help }) {
       <div className="brand" title={`风沙全平台视频下载器 v${version}`}>
         <i className="brand-mark">
           <Wind size={22} strokeWidth={2.3} />
-          {version && <em className="brand-mark-ver">v{version}</em>}
         </i>
         <div>
           <strong>风沙</strong>
-          <span>全平台视频下载器</span>
+          <span>视频工作台</span>
         </div>
       </div>
       <nav aria-label="工作区导航">
@@ -89,7 +88,7 @@ export function DownloadHeader({ state, environment, navigate, settings }) {
     <header className="download-top-header">
       <div className="download-top-title">
         <h1>链接下载</h1>
-        <p>粘贴视频、合集或博主链接，识别确认后自动排队下载。</p>
+        <p>单条视频可直接下载，合集先选集。</p>
       </div>
       <div className="download-top-meta">
         <div className="download-quick-stats" aria-label="下载概况">
@@ -105,7 +104,7 @@ export function DownloadHeader({ state, environment, navigate, settings }) {
             </button>
           ))}
         </div>
-        <button className={`engine-pill ${ready ? 'ready' : ''}`} onClick={settings}>
+        <button aria-label={ready ? "下载组件就绪" : environment.length ? "检查组件异常" : "检查环境"} className={`engine-pill ${ready ? 'ready' : ''}`} onClick={settings}>
           <i />
           {ready ? '组件就绪' : environment.length ? '组件异常' : '检查环境'}
           <ChevronRight size={13} />

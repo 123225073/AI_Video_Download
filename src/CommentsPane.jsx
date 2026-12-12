@@ -28,7 +28,17 @@ export default function CommentsPane({state,record,setRecord,perform,safe,onBack
   },[record?.id,record?.status,record?.comments.length]);
   const running=record?.busy||record?.status==='reading';
   useEffect(()=>{if(!running)return;const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[running]);
-  useEffect(()=>{setFilter('');setView('comments');setContactOpen(false);setSelected([]);setSingle(null);setBatch(null);setBatchOpen(false);setPrepared(null);setMessage('');setLimit(record?.status==='limited'?Math.min(5000,(record.comments?.length||0)+50):record?.limit||50);setAccount(state.accounts.find(a=>a.platform===record?.source.platform&&a.active)?.id||'');perform('contactBatchLast').then(b=>{if(b?.collectionId===scope.current)setBatch(b);}).catch(()=>{});},[record?.source?.id,record?.id]);
+  // The optimistic comment view gets a server id shortly after it opens.
+  // Keep the user's selected tab/filter when that same collection attaches.
+  const previousRecord = useRef(null);
+  useEffect(()=>{
+    const prev = previousRecord.current;
+    previousRecord.current = { source: record?.source?.id, id: record?.id };
+    if (!prev || prev.source !== record?.source?.id || prev.id || !record?.id) {
+      setFilter('');
+      setView('comments');
+    }
+    setContactOpen(false);setSelected([]);setSingle(null);setBatch(null);setBatchOpen(false);setPrepared(null);setMessage('');setLimit(record?.status==='limited'?Math.min(5000,(record.comments?.length||0)+50):record?.limit||50);setAccount(state.accounts.find(a=>a.platform===record?.source.platform&&a.active)?.id||'');perform('contactBatchLast').then(b=>{if(b?.collectionId===scope.current)setBatch(b);}).catch(()=>{});},[record?.source?.id,record?.id]);
   useEffect(()=>{const b=state.contactBatch;if(b?.collectionId===record?.id)setBatch(b);},[state.contactBatch,record?.id]);
   useEffect(()=>{if(!single&&!batchOpen)return;const previous=document.activeElement,main=document.querySelector('.main'),overflow=main?.style.overflow;if(main)main.style.overflow='hidden';const modal=document.querySelector('.contact-overlay:last-of-type .contact-drawer');modal?.querySelector('button,select,textarea')?.focus();const key=e=>{if(document.querySelector('.media-preview-dialog'))return;if(e.key==='Escape'){e.preventDefault();modal?.querySelector('header button')?.click();return;}if(e.key==='Tab'){const focusable=[...modal?.querySelectorAll('button:not(:disabled),select:not(:disabled),textarea:not(:disabled),input:not(:disabled)')||[]].filter(el=>el.getClientRects().length),first=focusable[0],last=focusable.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}};document.addEventListener('keydown',key);return()=>{document.removeEventListener('keydown',key);if(main)main.style.overflow=overflow;previous?.focus();};},[!!single,batchOpen]);
   if(!record)return null;

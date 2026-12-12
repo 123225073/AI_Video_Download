@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { cleanName } from './core.js';
 import { stopProcess } from './engine.js';
 import { wechatMetadata } from './wechat-creators.js';
@@ -44,17 +44,30 @@ export class WeChat {
     const collected = task.item.acquisition === 'wechat-collector';
     if (!collected && (!task.item.accountId || !this.accounts.account(task.item.accountId).lastSync)) throw new Error('WECHAT_LOGIN_REQUIRED');
     const media = collected ? await this.collector.resolve(task.item,signal) : await this.resolve(task.item.url, task.item.accountId, signal);
-    const file = path.join(directory, `${task.item.key.slice(0, 12)}${task.options.force ? `-${task.id.slice(0, 8)}` : ''}-${cleanName(task.item.title)}.mp4`);
+    signal.throwIfAborted();
+    const file = path.join(directory, `${task.item.key.slice(0, 12)}${task.options.force ? `-${(task.fileId || task.id).slice(0, 8)}` : ''}-${cleanName(task.item.title)}.mp4`);
     await new Promise((resolve, reject) => {
       const child = spawn(path.join(this.bin, 'node', 'node.exe'), [path.join(this.bin, 'wechat', 'download-link.cjs')], { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-      let result = null;
-      const abort = () => { if (child.connected) child.send({ cancel: true }); stopProcess(child); };
+      let result = null, stopTimer;
+      const abort = () => {
+        if (stopTimer) return;
+        // Let the worker release its own partial file before falling back to termination.
+        if (child.connected) child.send({ cancel: true }, () => {});
+        stopTimer = setTimeout(() => stopProcess(child), 2000);
+      };
       signal.addEventListener('abort', abort, { once: true });
-      const timer = setTimeout(() => { result = { error: 'WECHAT_DOWNLOAD_TIMEOUT' }; stopProcess(child); }, 30 * 60_000);
-      child.once('spawn', () => { if (signal.aborted) abort(); else child.send({ url: media.url, decodeKey: media.decodeKey, destination: file, temporary: `${file}.${task.id}.part`, ffmpeg: path.join(this.bin, 'ffmpeg', 'ffmpeg.exe') }); });
-      child.on('message', m => { if (m.progress) progress({ status: m.progress.processing ? 'processing' : 'downloading', bytes: m.progress.total, total: m.progress.expected || null }); if (m.completed || m.error) result = m; });
+      const timer = setTimeout(() => { result = { error: 'WECHAT_DOWNLOAD_TIMEOUT' }; abort(); }, 30 * 60_000);
+      child.once('spawn', () => { if (signal.aborted) abort(); else child.send({ url: media.url, decodeKey: media.decodeKey, destination: file, temporary: path.join(directory,`.fengsha-${randomUUID()}.part`), ffmpeg: path.join(this.bin, 'ffmpeg', 'ffmpeg.exe') }); });
+      child.on('message', m => { if (stopTimer) return; if (m.progress) progress({ status: m.progress.processing ? 'processing' : 'downloading', bytes: m.progress.total, total: m.progress.expected || null }); if (m.completed || m.error) result = m; });
       child.once('error', error => { result = { error: error.message }; });
-      child.once('close', () => { clearTimeout(timer); signal.removeEventListener('abort', abort); if (signal.aborted) reject(new Error('CANCELLED')); else if (result?.completed) resolve(); else reject(new Error(result?.error || 'WECHAT_DOWNLOAD_FAILED')); });
+      child.once('close', () => {
+        clearTimeout(timer); clearTimeout(stopTimer); signal.removeEventListener('abort', abort);
+        if (signal.aborted) return reject(new Error('CANCELLED'));
+        if (result?.completed) return resolve();
+        // A failed signed address must not be reused on the next attempt.
+        if (!collected && result?.error === 'WECHAT_MEDIA_UNAVAILABLE') this.resolved.delete(task.item.accountId+':'+task.item.url);
+        reject(new Error(result?.error || 'WECHAT_DOWNLOAD_FAILED'));
+      });
     });
     return { filePath: file, ...(await engine.verify(file, signal)) };
   }

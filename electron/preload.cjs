@@ -5,7 +5,7 @@ contextBridge.exposeInMainWorld('fengsha', {
   articlesIdentifyAuthor:invoke('articles-identify-author'),articlesAuthorize:invoke('articles-authorize'),
   articlesStart:invoke('articles-start'),articlesMore:invoke('articles-more'),articlesCollect:invoke('articles-collect'),articlesCancel:invoke('articles-cancel'),articlesShow:invoke('articles-show'),articlesGet:invoke('articles-get'),articlesFolder:invoke('articles-folder'),
   videoStart:invoke('video-start'),videoList:invoke('video-list'),videoGet:invoke('video-get'),videoOpenDraft:invoke('video-open-draft'),videoAction:invoke('video-action'),videoChoose:invoke('video-choose'),
-  snapshot: invoke('snapshot'), parse: invoke('parse'), enqueue: invoke('enqueue'),
+  snapshot: invoke('snapshot'), parse: invoke('parse'), stopParse: invoke('stop-parse'), enqueue: invoke('enqueue'),
   externalBrowserMode:invoke('external-browser-mode'),
   contentAction:invoke('content-action'),
   removeRecords:invoke('remove-records'),

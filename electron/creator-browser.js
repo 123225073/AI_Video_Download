@@ -1,8 +1,10 @@
 import { BrowserWindow, net } from 'electron';
+import { setTimeout as delay } from 'node:timers/promises';
 import {externalBrowserWindow} from './external-browser-window.js';
 import { profileFromUrl } from './creators.js';
 import { platformOf } from './core.js';
 import { resolveDouyin, douyinUrl, douyinResponse, douyinPayload } from './douyin.js';
+import { douyinPageState } from './douyin-page.js';
 
 function shortLinkResponse(session, url, { signal }) {
   return new Promise((resolve, reject) => {
@@ -74,10 +76,11 @@ export class CreatorBrowser {
     void debuggerApi.sendCommand('Network.enable', { maxResourceBufferSize: 4 * 1024 * 1024, maxTotalBufferSize: 8 * 1024 * 1024 }).catch(() => {});
   }
   async open(source, platform, accountId, signal, visible = true) {
-    if (this.window && !this.window.isDestroyed() && this.creatorUrl === source && this.accountId === accountId && this.window.webContents.getURL() === this.targetUrl) { if (visible) this.window.show(); return this.window; }
+    signal.throwIfAborted();
+    if (this.window && !this.window.isDestroyed() && this.creatorUrl === source && this.accountId === accountId && this.window.webContents.getURL() === this.targetUrl && this.accounts.matchesBrowser?.(this.window,platform,accountId)!==false) { if (visible) this.window.show(); return this.window; }
     this.close();
     const session = accountId ? this.accounts.getSession(accountId) : undefined;
-    this.window = this.accounts.usesExternal?.(platform,accountId)?await externalBrowserWindow(this.accounts.externalBrowser,source,platform,{session}):new BrowserWindow({ show: visible, width: 1100, height: 850, autoHideMenuBar: true, title: '博主作品 · 在官方页面完成登录或验证后返回风沙继续读取', webPreferences: { session, partition: session ? undefined : `fengsha-creator-guest-${platform}`, sandbox: true, nodeIntegration: false, contextIsolation: true, autoplayPolicy: 'document-user-activation-required' } });
+    this.window = this.accounts.usesExternal?.(platform,accountId)?await externalBrowserWindow(this.accounts.browserFor?.(platform,accountId)??this.accounts.externalBrowser,source,platform,{session,signal,visible}):new BrowserWindow({ show: visible, width: 1100, height: 850, autoHideMenuBar: true, title: '博主作品 · 在官方页面完成登录或验证后返回风沙继续读取', webPreferences: { session, partition: session ? undefined : `fengsha-creator-guest-${platform}`, sandbox: true, nodeIntegration: false, contextIsolation: true, autoplayPolicy: 'document-user-activation-required' } });
     this.window.setMenu(null);
     this.window.webContents.setAudioMuted(true);
     const allowed = value => { try { const url = new URL(value); return platformOf(value) === platform && url.protocol === 'https:' && !url.username && !url.password && !url.port; } catch { return false; } };
@@ -155,12 +158,27 @@ export class CreatorBrowser {
     const items = [...found.values()].slice(0, count);
     return { items, complete: complete && found.size <= count };
   }
+  async checkVideoPage() {
+    if (!this.window || this.window.isDestroyed()) throw new Error('官方窗口已关闭，请重试');
+    const state = await this.window.webContents.executeJavaScript(`(${douyinPageState.toString()})()`).catch(() => null);
+    if (state?.kind === 'login') throw new Error('Login required');
+    if (state?.kind === 'verification') throw new Error('DOUYIN_VERIFY_REQUIRED');
+    if (state?.kind === 'service-error') throw new Error('network 抖音服务暂时不可用');
+  }
   async videoInfo(source, accountId, signal) {
     await this.open(source, '抖音', accountId, signal, false);
     const url = douyinUrl(this.window.webContents.getURL());
     const id = new URL(url).pathname.match(/^\/video\/(\d+)$/)?.[1];
-    if (!id) throw new Error('抖音分享链接未返回原视频，请重新复制分享链接');
-    for (let attempt = 0; attempt < 12; attempt++) {
+    if (!id) {
+      await this.checkVideoPage();
+      throw new Error('抖音分享链接未返回原视频，请重新复制分享链接');
+    }
+    const requested = new URL(this.targetUrl).pathname.match(/^\/video\/(\d+)$/)?.[1];
+    if (requested && requested !== id) throw new Error('抖音页面跳转到了其他作品，请重新复制原视频分享链接');
+    // Background pages can receive the initial detail response after DOM ready.
+    // Finish as soon as the matching media arrives, without waiting for ads/assets.
+    const deadline = Date.now() + 12000;
+    do {
       if (signal.aborted) throw new Error('CANCELLED');
       if (this.window?.isDestroyed()) throw new Error('官方窗口已关闭，请重试');
       const video = this.videos?.get(id);
@@ -168,9 +186,10 @@ export class CreatorBrowser {
       if (video?.availability === 'private') throw new Error('Private video');
       if (video?.availability === 'restricted') throw new Error('DRM / paid content');
       if (video?.formats.length) return { ...video, http_headers: { ...video.http_headers, 'User-Agent': this.window.webContents.getUserAgent() } };
-      await new Promise(resolve => setTimeout(resolve, 500));
-    }
-    throw new Error('Fresh cookies / 登录验证：抖音页面尚未返回可下载的视频，请在账号管理完成登录或验证后重试');
+      await delay(200, undefined, { signal });
+    } while (Date.now() < deadline);
+    await this.checkVideoPage();
+    throw new Error('DOUYIN_NO_MEDIA');
   }
   close() { if (this.window && !this.window.isDestroyed()) this.window.close(); this.window = null; this.creatorUrl = null; this.targetUrl = null; this.accountId = null; this.videos = null; this.postEnds = null; }
 }

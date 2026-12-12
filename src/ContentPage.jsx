@@ -78,6 +78,7 @@ export default function ContentPage({commentsRoute,showSearch,showComments,exter
     {!studioOpen&&<div className={`content-top-bar ${workflow==='video'?'is-compact':''}`}>
       {workflow==='image'?<div><h1>作品搜索与二创</h1><p>关键词找笔记或视频 · 一键克隆 · 画面文案二创 · 发布准备</p></div>:<div/>}
       <div className="content-top-actions">
+        {workflow==='image'&&<button className="button" aria-expanded={tasksOpen} onClick={()=>setTasksOpen(!tasksOpen)}>我的克隆任务（{drafts.length}）</button>}
         <div className="replica-workspace-tabs" role="tablist" aria-label="复刻工作台"><button role="tab" aria-selected={workflow==='image'} onClick={()=>{if(videoDirty){notify('请先保存视频二创文案',true);return;}if(!canSwitch(draft?.id))return;setWorkflow('image');setStudioOpen(false);setCommentsOpen(false);}}>图文复刻</button><button role="tab" aria-selected={workflow==='video'} onClick={()=>{if(dirtyRef.current){notify('请先保存当前图文稿件',true);return;}if(!canSwitch(null))return;setWorkflow('video');setStudioOpen(false);setCommentsOpen(false);}}>视频复刻</button></div>
         {comments&&<button className="button" onClick={()=>{scrollPosition.current=document.querySelector('.main')?.scrollTop||0;commentSource.current=comments.source.id;setCommentsOpen(true);}}>打开评论采集结果</button>}
       </div>
@@ -86,9 +87,8 @@ export default function ContentPage({commentsRoute,showSearch,showComments,exter
 {workflow==='image'&&!studioOpen&&!commentsOpen&&!allBusy&&record?.action&&!record.action.dismissed&&dismissedAction!==record.action.id&&<SearchRecoveryPrompt record={record} perform={perform} automatic={actionAuto} onConsume={()=>setActionAuto(false)} onResume={resumeSearchAction} onDismiss={dismissSearchAction} onAccounts={accounts}/>}
 <div hidden={workflow==='video'||studioOpen||commentsOpen} className="content-search-view">
     <div className="clone-task-toolbar">
-      <button className="button" aria-expanded={tasksOpen} onClick={()=>setTasksOpen(!tasksOpen)}>我的克隆任务（{drafts.length}）</button>
       {!!drafts.length&&<select aria-label="已保存克隆稿" value={draft?.id||''} disabled={dirty} onChange={e=>e.target.value&&openDraft(e.target.value)}><option value="">快速切换已保存稿件…</option>{drafts.map(d=><option key={d.id} value={d.id}>{d.platform} · {d.title}</option>)}</select>}
-      {draft&&!studioOpen&&<button className="button" disabled={dirty} onClick={()=>enterStudio(draft.source)}>打开当前二创稿</button>}
+      {draft&&!studioOpen&&<button className="button" onClick={()=>enterStudio(draft.source)}>打开当前二创稿</button>}
       {dirty&&<span className="hint">请先保存当前修改再切换稿件。</span>}
     </div>
     {tasksOpen&&<section className="panel clone-task-list" aria-label="我的克隆任务"><h2>已保存的克隆任务</h2>{!drafts.length?<p className="hint">克隆开始后任务会自动保存。</p>:drafts.map(d=><article key={d.id}><div><strong title={d.title}>{d.title}</strong><span>{d.platform} · {{cloning:'正在保存素材',transcribing:'正在提取原文',draft:'可编辑', 'needs-action':'待继续'}[d.status]||d.status} · {new Date(d.createdAt).toLocaleString()}</span></div><button className="button" disabled={dirty} onClick={()=>openDraft(d.id)}>打开任务</button></article>)}{dirty&&<p className="hint">请先保存当前修改再切换任务。</p>}</section>}

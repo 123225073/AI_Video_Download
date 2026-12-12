@@ -12,7 +12,7 @@ test('账号页 Chrome 默认登录：状态真实、同会话采集、保留内
   const bundled=await build({stdin:{resolveDir:root,loader:'jsx',contents:`
     import React,{useState} from 'react';import{createRoot}from'react-dom/client';import{flushSync}from'react-dom';import{Accounts}from'./src/main.jsx';
     const root=createRoot(document.getElementById('root'));let key=0;
-    const base=()=>({id:'account-1',name:'测试账号',platform:'YouTube',active:true,status:'未登录',lastSync:null});
+    const base=()=>({id:'account-1',name:'测试账号',platform:'抖音',active:true,status:'未登录',lastSync:null});
     function Fixture({options}){
       const [accounts,setAccounts]=useState(options.accounts||[{...base(),...options.account}]);
       const [filter,setFilter]=useState('全部平台');
@@ -28,6 +28,10 @@ test('账号页 Chrome 默认登录：状态真实、同会话采集、保留内
         }
         if(method==='openExternalLogin'||method==='login'){
           if(window.openError)throw Error(window.openError);
+          if(accounts.find(a=>a.id===args[0])?.platform==='YouTube'){
+            setAccounts(old=>old.map(a=>a.id===args[0]?{...a,pendingYoutubeBrowser:args[1]||'chrome'}:a));
+            return {opened:true,manual:true,message:'请在独立窗口登录'};
+          }
           setAccounts(old=>old.map(a=>a.id===args[0]?{...a,status:'登录中',loginBackend:method==='openExternalLogin'?'external-chrome':'embedded'}:a));
           return method==='openExternalLogin'?{opened:true,message:'已打开本工具的 Chrome 标签，请在官方页面登录'}:undefined;
         }
@@ -35,7 +39,7 @@ test('账号页 Chrome 默认登录：状态真实、同会话采集、保留内
           if(window.holdComplete)await new Promise(resolve=>window.releaseComplete=resolve);
           const value=window.completeResult;
           if(args[1]?.automatic&&!value.verified)return {saved:false,verified:false};
-          if(value.saved)setAccounts(old=>old.map(a=>a.id===args[0]?{...a,status:value.verified?'网页登录已确认':'会话待验证',lastSync:value.verified?Date.now():a.lastSync}:a));
+          if(value.saved)setAccounts(old=>old.map(a=>a.id===args[0]?{...a,youtubeBrowser:a.pendingYoutubeBrowser,pendingYoutubeBrowser:undefined,status:value.verified?'网页登录已确认':'会话待验证',lastSync:value.verified?Date.now():a.lastSync}:a));
           return value;
         }
         if(method==='addAccount'){
@@ -53,6 +57,22 @@ test('账号页 Chrome 默认登录：状态真实、同会话采集、保留内
   for(const file of bundled.outputFiles){if(file.path.endsWith('.css'))await page.addStyleTag({content:file.text});if(file.path.endsWith('.js'))await page.addScriptTag({content:file.text});}
   const mount=options=>page.evaluate(options=>window.mountAccounts(options),options),button=name=>page.getByRole('button',{name,exact:true});
   const actions=()=>page.evaluate(()=>window.calls.filter(c=>c.method!=='externalBrowserStatus'));
+  await t.test('YouTube 单独打开原生浏览器，焦点返回不触发检测，允许改用 Edge',async()=>{
+    await mount({account:{platform:'YouTube'}});
+    await page.locator('.account-tabs').getByRole('button',{name:/YouTube/}).click();
+    await page.getByRole('region',{name:'YouTube 登录说明'}).waitFor();
+    assert.equal(await button('使用内置窗口登录（兼容）').count(),0);
+    await button('浏览器登录').click();await button('检测登录').waitFor();
+    await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+    assert.deepEqual(await actions(),[{method:'openExternalLogin',args:['account-1']}]);
+    await button('换用 Edge').click();await button('换用 Chrome').waitFor();
+    assert.deepEqual((await actions()).at(-1),{method:'openExternalLogin',args:['account-1','edge']});
+    await page.evaluate(()=>window.completeResult={verified:false,saved:false,message:'尚未看到头像'});
+    await button('检测登录').click();await page.getByRole('alert').getByText('尚未看到头像').waitFor();
+    await page.evaluate(()=>window.completeResult={verified:true,saved:true,message:'已确认网页登录'});
+    await button('检测登录').click();await button('重新登录 YouTube').waitFor();
+    assert.equal((await actions()).filter(x=>x.method==='completeAccount').length,2);
+  });
   await t.test('默认设置明确同一 Chrome 会话，接入状态不等于平台登录',async()=>{
     await mount();await page.getByText('Chrome 尚未接入',{exact:true}).waitFor();
     const settings=page.getByRole('region',{name:'网页登录浏览器设置'});assert.match(await settings.innerText(),/默认使用本机 Chrome/);assert.match(await settings.innerText(),/本工具打开的 Chrome 标签/);assert.match(await settings.innerText(),/不代表平台已登录/);

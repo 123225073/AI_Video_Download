@@ -68,8 +68,21 @@ async function run() {
   if (parsed.options.output) parsed.options.output = path.resolve(parsed.options.output);
   if (parsed.options.file) parsed.options.file = path.resolve(parsed.options.file);
   if (parsed.options.list) {
-    let manifest; try { manifest = JSON.parse(fs.readFileSync(path.resolve(parsed.options.list), 'utf8').replace(/^\uFEFF/, '')); }
-    catch { throw Object.assign(new Error('清单文件不存在或不是 UTF-8 JSON'), { code: 'INVALID_MANIFEST', exitCode: 2 }); }
+    // A newly exported list may still be locked or temporarily unreadable.
+    // Retry reads only, never a request that could have enqueued a task.
+    let manifest;
+    for (const wait of [0, 150, 450, 1000, 1500, 1500, 1800, 2100]) {
+      if (wait) await delay(wait);
+      try {
+        const data = fs.readFileSync(path.resolve(parsed.options.list), 'utf8').replace(/^\uFEFF/, '');
+        if (data.startsWith('%TSD-Header') || !data.trim()) continue;
+        manifest = JSON.parse(data);
+        break;
+      } catch (error) {
+        if (!['EACCES','EBUSY','EPERM'].includes(error.code)) break;
+      }
+    }
+    if (!manifest || typeof manifest !== 'object') throw Object.assign(new Error('清单文件不可读或不是有效的 UTF-8 JSON 对象或数组'), { code: 'INVALID_MANIFEST', exitCode: 2 });
     parsed.items = Array.isArray(manifest) ? manifest : manifest.data?.items || manifest.items;
     if (!Array.isArray(parsed.items)) throw Object.assign(new Error('清单需为数组或包含 items；可直接保存 inspect / creator 的 JSON 输出'), { code: 'INVALID_MANIFEST', exitCode: 2 });
   }

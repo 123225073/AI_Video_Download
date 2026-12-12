@@ -54,3 +54,13 @@ test('continuing on another video never merges that video or discards saved sele
  assert.notEqual(f.workflow.view().status,'complete');
  assert.deepEqual(f.navigation,[]);
 });
+
+test('登录后同账号切到独立浏览器，续读只打开原作品并保留已读评论',async()=>{
+ const f=fixture();await f.workflow.start('search','vUno6VvDnGk',20);
+ f.workflow.accounts.matchesBrowser=()=>false;
+ f.loginAt(selected);f.reads.length=0;f.navigation.length=0;
+ await f.workflow.more(f.workflow.record.id,20);
+ assert.deepEqual(f.navigation,[selected]);
+ assert.deepEqual(f.reads,[selected]);
+ assert.deepEqual([...f.workflow.view().comments].map(c=>c.id),['existing','new']);
+});

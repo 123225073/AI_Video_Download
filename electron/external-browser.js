@@ -2,6 +2,7 @@ import http from 'node:http';
 import {EventEmitter} from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const DEFAULT_ENDPOINT='http://127.0.0.1:9222';
 const LOOPBACK=new Set(['127.0.0.1','localhost','[::1]']);
@@ -162,17 +163,39 @@ export class ExternalBrowser extends EventEmitter{
     })();
     try{return await this.connecting;}finally{this.connecting=null;}
   }
-  async open(url,{platform,allowURL,onEvent,waitUntil='domcontentloaded',timeoutMs=30000,navigate=true,deferNavigation=false}={}){
+  async open(url,{platform,allowURL,onEvent,waitUntil='domcontentloaded',timeoutMs=30000,navigate=true,deferNavigation=false,hidden=false,inspectOnly=false}={}){
     const allowed=value=>externalOfficialURL(platform,value)&&(!allowURL||allowURL(value));
     if(!allowed(url))throw Error('只允许在所选平台的官方网页中继续。');
     await this.connect();const connection=this.connection;
-    const {targetId}=await connection.send('Target.createTarget',{url:'about:blank',background:true});
+    // "background" alone can create a visible window when Chrome has no tabs.
+    // Keep download-only targets out of the tab strip for their whole lifetime.
+    // A freshly started headless worker has no desktop window. Chromium can
+    // reject the additional "hidden" option when no other targets exist.
+    const headless=this.mode==='managed'&&this.lastStatus?.headless===true;
+    const create=()=>connection.send('Target.createTarget',{url:'about:blank',background:true,...(hidden&&!headless?{hidden:true}:{})});
+    let targetId;
+    for(let attempt=0;;attempt++){
+      try{({targetId}=await create());break;}
+      catch(error){
+        // A cold managed Chrome may accept its socket before its first target
+        // exists. Retry only this explicit pre-creation rejection, never a
+        // timeout or an uncertain result, and never fall back to a visible tab.
+        if(!hidden||headless||this.mode!=='managed'||!/^Hidden target can be created only when remote debugging is enabled/.test(error.message))throw error;
+        if(attempt===3)throw Error('专用浏览器暂时不能在后台打开网页。请在账号管理打开该平台的官方页后重试。');
+        await delay([350,700,1200][attempt]);
+        if(this.closing||this.connection!==connection||!connection.connected)throw Error('浏览器连接准备已取消');
+      }
+    }
     if(!targetId)throw Error('Chrome 未返回本工具新建的网页标识。');
-    const tab=new ExternalBrowserTab(this,targetId,allowed);this.tabs.set(targetId,tab);if(onEvent)tab.on('event',onEvent);
+    const tab=new ExternalBrowserTab(this,targetId,allowed,hidden);this.tabs.set(targetId,tab);if(onEvent)tab.on('event',onEvent);
     try{
       const attached=await connection.send('Target.attachToTarget',{targetId,flatten:true});tab.sessionId=attached.sessionId;
       if(!tab.sessionId)throw Error('Chrome 未允许连接本工具新建的网页。');
-      await connection.send('Page.enable',{},tab.sessionId);await connection.send('Runtime.enable',{},tab.sessionId);await connection.send('Network.enable',{maxResourceBufferSize:6*1024*1024,maxTotalBufferSize:12*1024*1024},tab.sessionId);
+      await connection.send('Page.enable',{},tab.sessionId);
+      if(!inspectOnly){
+        await connection.send('Runtime.enable',{},tab.sessionId);
+        await connection.send('Network.enable',{maxResourceBufferSize:6*1024*1024,maxTotalBufferSize:12*1024*1024},tab.sessionId);
+      }
       if(navigate&&!deferNavigation)await tab.navigate(url,{waitUntil,timeoutMs});return tab;
     }catch(e){await tab.close().catch(()=>{});throw e;}
   }
@@ -190,7 +213,7 @@ export class ExternalBrowser extends EventEmitter{
 }
 
 export class ExternalBrowserTab extends EventEmitter{
-  constructor(owner,targetId,allowed){super();Object.assign(this,{owner,targetId,allowed,sessionId:null,url:'about:blank',closed:false});this.privateRequests=new Set();}
+  constructor(owner,targetId,allowed,hidden=false){super();Object.assign(this,{owner,targetId,allowed,hidden,sessionId:null,url:'about:blank',closed:false});this.privateRequests=new Set();}
   send(method,params={}){
     if(this.closed||this.owner.tabs.get(this.targetId)!==this||!this.owner.connection?.connected)return Promise.reject(Error('本工具的 Chrome 网页连接已关闭，请重新打开。'));
     const methods=new Set(['Page.enable','Page.getFrameTree','Page.navigate','Page.reload','Runtime.enable','Runtime.evaluate','Network.enable','Network.disable','Network.getResponseBody','DOM.getDocument','DOM.querySelectorAll','DOM.getAttributes','DOM.setFileInputFiles','Input.insertText','Input.dispatchKeyEvent','Input.dispatchMouseEvent']);
@@ -237,7 +260,7 @@ export class ExternalBrowserTab extends EventEmitter{
     if(result.exceptionDetails)throw Error(result.exceptionDetails.exception?.description||result.exceptionDetails.text||'Chrome 页面读取异常');
     return result.result?.value;
   }
-  async show(){if(this.closed||this.owner.tabs.get(this.targetId)!==this||!this.owner.connection?.connected)throw Error('本工具的 Chrome 网页连接已关闭，请重新打开。');await this.owner.connection.send('Target.activateTarget',{targetId:this.targetId});}
+  async show(){if(this.closed||this.owner.tabs.get(this.targetId)!==this||!this.owner.connection?.connected)throw Error('本工具的 Chrome 网页连接已关闭，请重新打开。');if(this.hidden)return;await this.owner.connection.send('Target.activateTarget',{targetId:this.targetId});}
   async responseBody(requestId){return this.send('Network.getResponseBody',{requestId});}
   async close(){
     if(this.closed)return {closed:true};

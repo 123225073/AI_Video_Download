@@ -7,10 +7,10 @@ export class UserSearchBrowser {
   constructor(accounts) { this.accounts = accounts; this.window = null; }
   close() { const w = this.window; this.window = null; if (w && !w.isDestroyed()) w.close(); }
   async read(record, signal, initial = false) {
-    if (initial || !this.window || this.window.isDestroyed() || this.recordId !== record.id) {
+    if (initial || !this.window || this.window.isDestroyed() || this.recordId !== record.id || this.accounts.matchesBrowser?.(this.window,record.platform,record.accountId)===false) {
       this.close(); this.recordId = record.id;
       const s = record.accountId ? this.accounts.getSession(record.accountId) : undefined;
-      const window = this.window = this.accounts.usesExternal?.(record.platform,record.accountId)?await externalBrowserWindow(this.accounts.externalBrowser,searchUrl(record.platform,record.keyword),record.platform,{session:s}):new BrowserWindow({ width: 1100, height: 800, autoHideMenuBar: true, title: '用户搜索 · 完成登录或验证后，返回风沙读取官方页面结果', webPreferences: { session: s, partition: s ? undefined : `fengsha-user-search-${record.platform}`, sandbox: true, contextIsolation: true, nodeIntegration: false, autoplayPolicy: 'document-user-activation-required' } });
+      const window = this.window = this.accounts.usesExternal?.(record.platform,record.accountId)?await externalBrowserWindow(this.accounts.browserFor?.(record.platform,record.accountId)??this.accounts.externalBrowser,searchUrl(record.platform,record.keyword),record.platform,{session:s}):new BrowserWindow({ width: 1100, height: 800, autoHideMenuBar: true, title: '用户搜索 · 完成登录或验证后，返回风沙读取官方页面结果', webPreferences: { session: s, partition: s ? undefined : `fengsha-user-search-${record.platform}`, sandbox: true, contextIsolation: true, nodeIntegration: false, autoplayPolicy: 'document-user-activation-required' } });
       window.setMenu(null); window.webContents.setAudioMuted(true);
       const origin = new URL(searchUrl(record.platform, record.keyword)).origin;
       const origins = record.platform === '小红书' ? [origin, 'https://xiaohongshu.com'] : [origin];

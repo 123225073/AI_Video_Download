@@ -65,22 +65,22 @@ export async function discoverBrowserCandidates({env=process.env,registered=regi
 }
 
 export class ManagedBrowser{
-  constructor({directory,candidates,discover=discoverBrowserCandidates,exists=async file=>{try{return (await fs.stat(file)).isFile();}catch{return false;}},mkdir=fs.mkdir,spawnProcess=spawn,readActivePort=chromeActivePort,readStatus=externalChromeStatus,wait=delay,startTimeoutMs=15000,pollMs=150}={}){
+  constructor({directory,family,headless=false,candidates,discover=discoverBrowserCandidates,exists=async file=>{try{return (await fs.stat(file)).isFile();}catch{return false;}},mkdir=fs.mkdir,spawnProcess=spawn,readActivePort=chromeActivePort,readStatus=externalChromeStatus,wait=delay,startTimeoutMs=15000,pollMs=150}={}){
     if(!directory||!path.isAbsolute(directory))throw Error('专用浏览器资料目录必须是绝对路径');
     Object.assign(this,{directory:path.resolve(directory),candidates,discover,exists,mkdir,spawnProcess,readActivePort,readStatus,wait,startTimeoutMs,pollMs});
-    this.starting=null;this.controller=null;this.selected=null;
+    this.family=family;this.headless=headless;this.starting=null;this.controller=null;this.selected=null;
   }
   async selection(){
     if(this.selected&&await this.exists(this.selected.executable))return this.selected;
     // Keep the browser family stable across launches when both are installed.
     const available=[];
     const collect=async candidates=>{for(const candidate of candidates){
-      if(!path.isAbsolute(candidate.executable)||!['chrome','edge'].includes(candidate.kind))continue;
+      if(!path.isAbsolute(candidate.executable)||!['chrome','edge'].includes(candidate.kind)||this.family&&candidate.kind!==this.family)continue;
       if(await this.exists(candidate.executable))available.push({...candidate,profile:path.join(this.directory,candidate.kind)});
     }};
     await collect(this.candidates||browserCandidates());
     const retainedFamilies=[];
-    for(const kind of ['chrome','edge'])if(await this.exists(path.join(this.directory,kind,'Local State')))retainedFamilies.push(kind);
+    for(const kind of this.family?[this.family]:['chrome','edge'])if(await this.exists(path.join(this.directory,kind,'Local State')))retainedFamilies.push(kind);
     // Normal installs need no subprocess. Query registered custom locations only
     // if no browser was found, or an existing profile's browser is missing from
     // the standard candidates. An installed Edge must not hide a custom Chrome
@@ -112,9 +112,12 @@ export class ManagedBrowser{
   async start(signal){
     const browser=await this.selection();signal.throwIfAborted();
     if(!browser)throw Object.assign(Error((await this.status()).message),{reason:'browser-missing'});
-    const existing=await this.inspect(browser);signal.throwIfAborted();if(existing)return existing;
+    const existing=await this.inspect(browser);signal.throwIfAborted();
+    if(existing&&this.headless)throw Error('该账号的浏览器仍在使用，请结束当前网页操作后再检测。');
+    if(existing)return existing;
     await this.mkdir(browser.profile,{recursive:true});signal.throwIfAborted();
     const args=[`--user-data-dir=${browser.profile}`,'--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--no-first-run','--no-default-browser-check','--no-startup-window'];
+    if(this.headless)args.push('--headless');
     let failure=null,exited=false;
     const child=this.spawnProcess(browser.executable,args,{windowsHide:true,stdio:'ignore'});
     const failed=()=>{failure=Error(`${browser.name} 专用浏览器未能启动，请检查浏览器是否正常安装。`);};
@@ -124,7 +127,7 @@ export class ManagedBrowser{
       const until=Date.now()+this.startTimeoutMs;
       do{
         signal.throwIfAborted();if(failure)throw failure;
-        const ready=await this.inspect(browser);signal.throwIfAborted();if(ready)return ready;
+        const ready=await this.inspect(browser);signal.throwIfAborted();if(ready)return this.headless?{...ready,headless:true}:ready;
         await this.wait(this.pollMs,undefined,{signal});
       }while(Date.now()<until);
       throw Error(`${browser.name} 专用浏览器启动超时，请关闭本工具的空白专用浏览器窗口后重试；组织策略限制需要管理员处理。`);

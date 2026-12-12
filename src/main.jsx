@@ -10,19 +10,33 @@ import {
 import './style.css';
 import './workflow.css';
 import './creator-workflow.css';
-import CreatorPage from './CreatorPage.jsx';
-import ContentPage from './ContentPage.jsx';
-import ArticlePage from './ArticlePage.jsx';
+const CreatorPage = React.lazy(() => import('./CreatorPage.jsx'));
+const ContentPage = React.lazy(() => import('./ContentPage.jsx'));
+const ArticlePage = React.lazy(() => import('./ArticlePage.jsx'));
 import { enqueueInChunks, concurrencyLabel } from './batch.js';
-import SettingsPage from './SettingsPage.jsx';
-import TranscriptionPage from './TranscriptionPage.jsx';
+const SettingsPage = React.lazy(() => import('./SettingsPage.jsx'));
+const TranscriptionPage = React.lazy(() => import('./TranscriptionPage.jsx'));
 import Thumb from './Thumbnail.jsx';
 import MediaPreview from './MediaPreview.jsx';
 import { useRecordRemoval } from './RecordRemoval.jsx';
 import { ExternalBrowserStatus, AccountBrowserActions, useAccountBrowserLogin } from './ExternalBrowserLogin.jsx';
 import { creatorLoginPrompt, bilibiliCreatorSource, CREATOR_LOGIN_REQUIRED } from '../electron/creator-login.js';
 import { Sidebar, DownloadHeader } from './WorkspaceShell.jsx';
+// Load shared overrides last, independent of the order in which pages are visited.
+import './CollectorConnectionPrompt.css';
+import './comments-workspace.css';
+import './studio-comparison.css';
+import './video-style-picker.css';
+import './VideoArticleOptions.css';
+import './video-workbench.css';
+import './search-recovery.css';
+import './content-studio.css';
+import './article.css';
+import './settings-workflow.css';
+import './transcription-workflow.css';
 import './workspace.css';
+import './download.css';
+import { quickItems, progressPercent } from './quick-download.js';
 
 const api = window.fengsha;
 const PLATFORMS = ['视频号', '抖音', '小红书', 'B站', 'YouTube'];
@@ -90,6 +104,22 @@ function Modal({ title, children, close }) {
   );
 }
 
+class PageBoundary extends React.Component {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidUpdate(prev) {
+    if (this.state.failed && prev.page !== this.props.page) this.setState({ failed: false });
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return <section className="panel empty" role="alert">
+      <h3>当前页面加载失败</h3>
+      <p>后台下载会继续。请重新打开页面，若仍失败请重启软件。</p>
+      <Button onClick={() => this.setState({ failed: false })}>重新打开页面</Button>
+    </section>;
+  }
+}
+
 function App() {
   const [state, setState] = useState(null);
   const [page, setPage] = useState('new');
@@ -97,6 +127,18 @@ function App() {
   const [results, setResults] = useState([]);
   const [text, setText] = useState('');
   const [parsing, setParsing] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [tab, setTab] = useState('single');
+  const [resultSource, setResultSource] = useState('');
+  const parseLock = React.useRef(false);
+  const stopRequested = React.useRef(false);
+  const stopParse = () => {
+    stopRequested.current = true;
+    safe('stopParse');
+  };
+  const addLock = React.useRef(false);
+  const mainRef = React.useRef(null);
+  React.useLayoutEffect(() => { mainRef.current?.scrollTo(0, 0); }, [page]);
   const [toast, setToast] = useState(null);
   const [accountFilter, setAccountFilter] = useState('全部平台');
   const [creatorRecord, setCreatorRecord] = useState(null);
@@ -172,7 +214,7 @@ function App() {
     try {
       return await call(name, ...args);
     } catch (e) {
-      notify(e.message, true);
+      if (!['openExternalLogin','completeAccount'].includes(name)) notify(e.message, true);
       throw e;
     }
   };
@@ -186,17 +228,51 @@ function App() {
     } catch {}
   };
 
-  async function parse(limit = 30, source = text) {
+  async function addDirect(items) {
+    if (addLock.current || !items.length) return;
+    addLock.current = true;
+    setAdding(true);
+    try {
+      const r = await perform('enqueue', items, {});
+      notify(r.added.length
+        ? "已加入 " + r.added.length + " 条下载" + (r.skipped.length ? "，跳过 " + r.skipped.length + " 条" : "")
+        : r.skipped[0]?.reason || "没有可加入的条目");
+    } catch { /* perform displays the error */ }
+    finally { addLock.current = false; setAdding(false); }
+  }
+
+  async function parse(limit = 30, source = text, direct = false, index = null, connect = false) {
+    if (parseLock.current || addLock.current) return;
+    parseLock.current = true;
+    stopRequested.current = false;
     setParsing(true);
     try {
-      const r = await perform('parse', source, limit);
-      setResults(r);
-      if (limit > 30 && r[0]?.items.length) setGroup(r[0]);
-    } catch {
-      /* The error toast remains visible. */
-    } finally {
-      setParsing(false);
-    }
+      const r = await perform('parse', source, limit, connect);
+      if (r.stopped || stopRequested.current) {
+        const partial = r.results || r;
+        if (partial.length && limit === 30 && index === null) {
+          setResults(partial);
+          setResultSource('');
+        }
+        return notify('已停止识别，本次未自动加入下载。');
+      }
+      if (limit > 30) {
+        if (!r[0]?.items.length) return notify(r[0]?.error || '暂时无法读取更多，已保留原清单', true);
+        setGroup(r[0]);
+        setResults(prev => prev.map(g => g.url === source ? r[0] : g));
+      } else if (index !== null) {
+        setResults(prev => prev.map((g, i) => i === index ? r[0] : g));
+      } else {
+        setResults(r);
+        setResultSource(source);
+        if (direct) {
+          const items = quickItems(r, tab === 'batch');
+          if (items.length) await addDirect(items);
+          else notify('未加入下载，请查看识别结果并选择可用条目。');
+        }
+      }
+    } catch { /* perform displays the error */ }
+    finally { parseLock.current = false; setParsing(false); }
   }
 
   const goAccounts = platform => {
@@ -245,7 +321,7 @@ function App() {
   }
 
   const running = state.tasks.filter(t => ['downloading', 'processing'].includes(t.status));
-  const speed = running.reduce((a, t) => a + (t.progress.speed || 0), 0);
+  const speed = running.reduce((a, t) => a + (t.progress?.speed || 0), 0);
 
   return (
     <div className={`application ${['transcription', 'archive'].includes(page) ? 'manuscript-mode' : page === 'settings' ? 'settings-mode' : ''}`}>
@@ -271,7 +347,10 @@ function App() {
           settings={() => goSettings(settingsSection)}
           help={() => safe('openHelp')}
         />
-        <main className="main">
+        <main ref={mainRef} className="main">
+          {state.storageError && <div className="storage-warning" role="alert"><AlertCircle size={17}/>{state.storageError}</div>}
+          <PageBoundary page={page}>
+          <React.Suspense fallback={<div className="page-loading" role="status"><LoaderCircle className="spin" size={18}/>正在打开工作区…</div>}>
           <div hidden={page !== 'articles'}>
             {(opened.articles || page === 'articles') && <ArticlePage {...{ state, perform, safe }} />}
           </div>
@@ -291,7 +370,7 @@ function App() {
             <NewDownload
               navigate={navigate}
               environmentSettings={() => goSettings('application')}
-              {...{ state, text, setText, results, parsing, parse, safe, perform, notify, identifyCreator, identifying }}
+              {...{ state, text, setText, results, resultSource, setResults, tab, setTab, adding, addDirect, parsing, parse, stopParse, safe, perform, notify, identifyCreator, identifying }}
               resumeCreator={creatorRecord ? () => setPage('creator') : null}
               open={g => { setGroup(g); setPage('selection'); }}
               settings={() => goSettings('download')}
@@ -323,6 +402,7 @@ function App() {
               onTranscribe={transcribeSource}
               {...{ state, group, perform, notify, parsing }}
               back={() => setPage('new')}
+              stopParse={stopParse}
               more={() => parse(300, group.url)}
               done={() => setPage('tasks')}
             />
@@ -371,11 +451,13 @@ function App() {
               preferences={section => <Preferences {...{ state, safe, perform, notify, section }} accounts={goAccounts} />}
             />
           )}
+          </React.Suspense>
+          </PageBoundary>
         </main>
       </div>
 
       <footer className="statusbar">
-        <span><i className="status-dot" />本地资料库 · v{state.version}</span>
+        <span><i className="status-dot" />本地资料库</span>
         <div>
           <span><ArrowDown size={13} />下载速度 {speed ? `${bytes(speed)}/s` : '—'}</span>
           <span><Download size={13} />{running.length} 个任务执行中</span>
@@ -425,16 +507,29 @@ function Heading({ title, subtitle, action }) {
 }
 
 function NewDownload({
-  navigate, environmentSettings, state, text, setText, results, parsing, parse,
-  safe, perform, open, settings, accounts, identifyCreator, identifying, resumeCreator
+  navigate, environmentSettings, state, text, setText, results, resultSource, setResults, tab, setTab, adding, addDirect, parsing, parse, stopParse,
+  safe, perform, notify, open, settings, accounts, identifyCreator, identifying, resumeCreator
 }) {
-  const [tab, setTab] = useState('single');
-  const busy = parsing || identifying || Boolean(state.creatorProgress);
+  const busy = adding || parsing || identifying || Boolean(state.creatorProgress);
+
+  const tasks = new Map();
+  for (const task of state.tasks) {
+    if (!tasks.has(task.item.key)) tasks.set(task.item.key, task);
+  }
+  const saved = new Set(state.media.filter(m => m.exists).map(m => m.id));
+  const recent = state.tasks.filter(t => ['queued','retry-wait','downloading','processing'].includes(t.status));
+  const preview = recent.length ? recent : state.tasks;
+
+  const matches = text === resultSource && results.length > 0;
+  const readyItems = matches ? quickItems(results, tab === 'batch') : [];
+  const canSubmit = item => !tasks.has(item.key) || ['completed','cancelled','failed'].includes(tasks.get(item.key).status);
+  const nextItems = readyItems.filter(item => canSubmit(item) && !(state.settings.skipDuplicates && saved.has(item.key)));
+  const direct = () => nextItems.length ? addDirect(nextItems) : parse(30, text, true);
 
   async function pasteFromClipboard() {
     try {
       const value = await perform('clipboard');
-      if (!value) return;
+      if (!value?.trim()) return notify('剪贴板里没有文字，请先复制分享链接');
       if (tab === 'batch' && text.trim()) {
         setText(prev => `${prev.trimEnd()}\n${value}`);
       } else {
@@ -456,7 +551,7 @@ function NewDownload({
 
       <section className="panel input-panel">
         <div className="input-panel-heading">
-          <h2><Link size={17} />链接识别</h2>
+          <h2><Link size={17} />分享链接</h2>
           <div className="tabs">
             <button className={tab === 'single' ? 'selected' : ''} onClick={() => setTab('single')}>单条链接</button>
             <button className={tab === 'batch' ? 'selected' : ''} onClick={() => setTab('batch')}>批量链接</button>
@@ -465,20 +560,32 @@ function NewDownload({
         <textarea
           aria-label="视频链接"
           value={text}
+          readOnly={busy}
+          onDrop={event => {
+            event.preventDefault();
+            if (busy) return;
+            const value = event.dataTransfer.getData('text/plain') || event.dataTransfer.getData('text/uri-list');
+            if (!value) return notify('请拖入网页链接或分享文字');
+            setText(tab === 'batch' && text.trim() ? text.trimEnd() + '\n' + value : value);
+          }}
           onChange={e => setText(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={tab === 'single' ? '粘贴视频、合集或播放列表的分享链接或文案…' : '每行粘贴一个链接，批量模式下点“粘贴链接”会自动换行追加…'}
-          rows={tab === 'single' ? 4 : 6}
+          placeholder={tab === 'single' ? '粘贴或拖入视频链接、合集链接或分享文案…' : '每行粘贴一个链接，批量模式下点“粘贴链接”会自动换行追加…'}
+          rows={tab === 'single' ? 3 : 5}
         />
         <div className="input-actions">
           <div>
-            <Button onClick={pasteFromClipboard}><Clipboard size={15} />粘贴链接</Button>
-            <Button variant="quiet" onClick={() => setText('')} disabled={!text}><Trash2 size={15} />清空</Button>
-            <span className="input-shortcut-hint">一次最多 30 条 · Ctrl + Enter 识别</span>
+            <Button disabled={busy} onClick={pasteFromClipboard}><Clipboard size={15} />粘贴链接</Button>
+            <Button variant="quiet" onClick={() => { setText(''); setResults([]); }} disabled={busy || (!text && !results.length)}><Trash2 size={15} />清空</Button>
+            <span className="input-shortcut-hint">{tab === 'batch' ? '最多 30 条' : 'Ctrl + Enter 识别'}</span>
           </div>
           <Button disabled={!text.trim() || busy} onClick={identifyCreator}><Users size={16} />识别博主</Button>
-          <Button variant="primary" disabled={!text.trim() || busy} onClick={() => parse()}>
+          <Button disabled={!text.trim() || busy} onClick={() => parse()}>
             {parsing ? <LoaderCircle size={16} className="spin" /> : <Search size={16} />}识别视频 / 合集
+          </Button>
+          <Button variant="primary" disabled={!text.trim() || busy || (matches && !nextItems.length)}
+            title="使用下方默认设置，仅下载独立视频。遇到合集或识别失败时请逐条确认。" onClick={direct}>
+            <Download size={16} />{tab === 'batch' ? '批量下载' : '直接下载'}
           </Button>
         </div>
         {parsing && (
@@ -487,7 +594,8 @@ function NewDownload({
             {state.parseProgress
               ? `正在识别第 ${state.parseProgress.index} / ${state.parseProgress.total} 个链接 · ${state.parseProgress.platform}`
               : '正在联系源平台…'}
-            <span>部分平台需要登录，识别不会自动下载</span>
+            <span>可切换工作区，保留本次识别结果</span>
+            {!adding && <button className="text-button" onClick={stopParse}>停止识别</button>}
           </div>
         )}
         <div className="defaults-inline-bar" aria-label="下载默认设置">
@@ -519,52 +627,91 @@ function NewDownload({
             </button>
           );
         })}
-        <span>点击平台管理登录</span>
+
       </section>
 
       <div className="section-title results-head">
-        <h2>本次识别 {results.length ? <small>({results.length})</small> : null}</h2>
-        {resumeCreator && <Button onClick={resumeCreator}><Users size={15} />继续上次博主清单</Button>}
+        <h2>{results.length ? (matches ? '识别结果' : '上次识别') : recent.length ? '正在下载与排队' : '最近下载'}
+          {!!results.length && <small>（{results.length}）</small>}
+        </h2>
+        <div className="results-links">
+          {resumeCreator && <button className="text-button" onClick={resumeCreator}>继续上次博主清单</button>}
+          {!!results.length && <button className="text-button" disabled={busy} onClick={() => setResults([])}>收起结果</button>}
+          <button className="text-button" onClick={() => navigate('tasks')}>全部任务<ChevronRight size={14}/></button>
+        </div>
       </div>
 
       {results.length ? (
         <div className="results">
-          {results.map((g, i) => (
-            <section className="result-row" key={`${g.url}-${i}`}>
+          {results.map((g, i) => {
+            const item = quickItems([g])[0];
+            const task = item && tasks.get(item.key);
+            return <section className="result-row" key={g.url + i}>
               <Thumb item={g.items[0] || {}} />
               <div className="result-description">
-                <h3>{g.title || `${g.platform}分享链接`}</h3>
-                <p>{g.error || (g.items.length > 1 ? `已获取 ${g.items.length} 条${g.complete ? ' · 清单读取完成' : ' · 清单可能尚未完整'}` : g.items[0]?.author || '')}</p>
+                <h3 title={g.title}>{g.title || g.platform + '分享链接'}</h3>
+                <p>{g.error || (!item ? '已获取 ' + g.items.length + ' 条' + (!g.complete ? '，可继续读取' : '') : item.author)}</p>
                 <span className="source-url" title={g.url}>{g.url}</span>
               </div>
               <Platform name={g.platform} />
-              <Badge tone={g.error ? 'amber' : 'blue'}>
-                {g.error ? (g.category === 'auth' ? '需要登录' : '解析失败') : g.items.length > 1 ? '集合 / 列表' : '单视频'}
-              </Badge>
-              {g.error ? (
-                <Button onClick={() => (g.category === 'auth' ? accounts(g.platform) : safe('openSource', g.url))}>
-                  {g.category === 'auth' ? '去登录' : '检查原链接'}<ChevronRight size={15} />
-                </Button>
-              ) : (
-                <Button variant="primary" onClick={() => open(g)}>
+              {g.category === 'wechat-connect' ? <>
+                <Button disabled={busy} onClick={() => parse(30, g.url, false, i)}>重新识别</Button>
+                <Button variant="primary" disabled={busy} onClick={() => parse(30, g.url, false, i, true)}>连接微信并识别</Button>
+              </> : g.error ? <>
+                <Badge tone="amber">{g.category === 'auth' ? '需要登录' : g.category === 'verification' ? '需要验证' : '解析失败'}</Badge>
+                {['auth','verification'].includes(g.category)
+                  ? <Button onClick={() => accounts(g.platform)}>{g.category === 'verification' ? '去验证' : '去登录'}</Button>
+                  : <Button onClick={() => safe('openSource', g.url)}>检查原链接</Button>}
+                <Button disabled={busy} onClick={() => parse(30, g.url, false, i)}><RotateCw size={14}/>重新识别</Button>
+              </> : <>
+                <Button variant={item ? 'quiet' : 'primary'} onClick={() => open(g)}>
                   {g.items.length > 1 ? '选择条目' : '查看内容'}<ChevronRight size={15} />
                 </Button>
-              )}
-            </section>
-          ))}
+                {item && (task && (!canSubmit(item) || task.status === 'failed')
+                  ? <InlineTask {...{ task, safe, navigate }} />
+                  : saved.has(item.key) && state.settings.skipDuplicates
+                    ? <Button onClick={() => safe('locateFile', item.key)}><FolderOpen size={15}/>定位文件</Button>
+                    : <Button variant="primary" disabled={busy} onClick={() => addDirect([item])}><Download size={15}/>下载此条</Button>)}
+              </>}
+            </section>;
+          })}
         </div>
-      ) : (
-        <section className="panel">
-          <Empty icon={Link} title="从一个视频链接开始" text="识别后会展示标题、平台和可选条目，由你确认后加入下载队列。" />
-        </section>
-      )}
-      <p className="bottom-hint"><CircleHelp size={15} />合集首次读取最多 30 条，可在内容选择页继续读取。</p>
+      ) : preview.length ? <section className="panel recent-list">
+        {preview.slice(0, 4).map(task => <div className="recent-row" key={task.id}>
+          <Thumb item={task.item}/>
+          <div className="result-description">
+            <h3 title={task.item.title}>{task.item.title}</h3>
+            <p>{task.item.author} · {date(task.createdAt)}</p>
+          </div>
+          <Platform name={task.item.platform}/>
+          <InlineTask {...{ task, safe, navigate }} exists={saved.has(task.item.key)} />
+        </div>)}
+      </section> : <section className="first-download">
+        <div aria-hidden="true"><Wind size={36}/><FileVideo size={30}/></div>
+        <div><h3>还没有下载任务</h3><p>粘贴链接后点「直接下载」。要调整画质、目录或选择分集，请先点「识别视频 / 合集」。</p></div>
+      </section>}
     </div>
   );
 }
 
-function Selection({ onVideo, onTranscribe, state, group, perform, notify, back, more, done, parsing }) {
-  const duplicate = item => state.media.some(m => m.id === item.key && m.exists);
+function InlineTask({ task, safe, navigate, exists }) {
+  const percent = progressPercent(task.progress);
+  const running = task.status === 'downloading';
+  return <div className="inline-task">
+    <button className="text-button" onClick={() => navigate('tasks', ['queued','paused','retry-wait'].includes(task.status) ? 'waiting' : ['downloading','processing'].includes(task.status) ? 'running' : task.status === 'failed' ? 'attention' : task.status)} title={task.message}>
+      <StatusIcon status={task.status}/>{STATUS[task.status]}
+      {running && percent !== null && ' ' + percent + '%'}
+    </button>
+    {task.status === 'completed' && exists && <Button onClick={() => safe('locateFile', task.item.key)}><FolderOpen size={15}/>定位文件</Button>}
+    {task.status === 'paused' && <Button onClick={() => safe('action', task.id, 'resume')}><Play size={15}/>继续</Button>}
+    {running && <Button onClick={() => safe('action', task.id, 'pause')}><Pause size={15}/>暂停</Button>}
+    {task.status === 'failed' && <Button onClick={() => navigate('tasks','attention')}>查看原因</Button>}
+  </div>;
+}
+
+function Selection({ onVideo, onTranscribe, state, group, perform, notify, back, more, done, parsing, stopParse }) {
+  const existing = new Set(state.media.filter(m => m.exists).map(m => m.id));
+  const duplicate = item => existing.has(item.key);
   const [selected, setSelected] = useState(() => new Set(group.items.filter(i => i.available && !duplicate(i)).map(i => i.key)));
   const [query, setQuery] = useState('');
   const [quality, setQuality] = useState(state.settings.quality);
@@ -578,6 +725,10 @@ function Selection({ onVideo, onTranscribe, state, group, perform, notify, back,
     setQuery('');
     setSelected(new Set(group.items.filter(i => i.available && !duplicate(i)).map(i => i.key)));
   }, [group.url]);
+  useEffect(() => {
+    const available = new Set(group.items.filter(item => item.available).map(item => item.key));
+    setSelected(prev => new Set([...prev].filter(key => available.has(key))));
+  }, [group.items]);
 
   const visible = group.items.filter(i => i.title.toLowerCase().includes(query.toLowerCase()));
   function toggle(id) {
@@ -596,7 +747,7 @@ function Selection({ onVideo, onTranscribe, state, group, perform, notify, back,
     setConfirm(false);
     setBusy(true);
     try {
-      const result = await enqueueInChunks(perform, group.items.filter(i => selected.has(i.key)), { quality, archive, savePath, force });
+      const result = await enqueueInChunks(perform, group.items.filter(i => i.available && selected.has(i.key)), { quality, archive, savePath, force });
       notify(`已加入 ${result.added.length} 条，跳过 ${result.skipped.length} 条${result.error ? `；后续提交中断：${result.error}` : ''}`, Boolean(result.error));
       if (result.added.length && !result.error) done();
     } finally {
@@ -623,6 +774,7 @@ function Selection({ onVideo, onTranscribe, state, group, perform, notify, back,
               <h2>{group.title}</h2>
               <p><Platform name={group.platform} /> {group.items[0]?.author}</p>
             </div>
+            {parsing && <Button onClick={stopParse}>停止识别</Button>}
             {!group.complete && (
               <Button disabled={parsing} onClick={more}>
                 {parsing ? <LoaderCircle className="spin" size={15} /> : <Plus size={15} />}读取更多（最多 300 条）
@@ -739,6 +891,7 @@ function Tasks({ initialFilter, state, safe, perform, notify, accounts, newDownl
   const [filter, setFilter] = useState(initialFilter || 'all');
   const [query, setQuery] = useState('');
   const [platform, setPlatform] = useState('全部平台');
+  const [limit, setLimit] = useState(60);
   const [detailId, setDetailId] = useState(null);
 
   useEffect(() => {
@@ -752,12 +905,15 @@ function Tasks({ initialFilter, state, safe, perform, notify, accounts, newDownl
           : f === 'attention' ? t.status === 'failed'
             : t.status === f)
   );
+  useEffect(() => setLimit(60), [query, platform, filter]);
   const count = f => state.tasks.filter(t => match(t, f)).length;
   const visible = state.tasks.filter(
     t => match(t, filter)
       && (platform === '全部平台' || t.item.platform === platform)
       && `${t.item.title} ${t.item.author}`.toLowerCase().includes(query.toLowerCase()),
   );
+  const pausable = state.tasks.filter(t => ['downloading','processing','queued','retry-wait'].includes(t.status));
+  const bulk = (tasks, action) => safe('action', tasks.map(t => t.id), action);
   const detail = state.tasks.find(t => t.id === detailId);
 
   const filterTabs = [
@@ -805,21 +961,24 @@ function Tasks({ initialFilter, state, safe, perform, notify, accounts, newDownl
           <option>全部平台</option>
           {PLATFORMS.map(p => <option key={p}>{p}</option>)}
         </select>
-        <Button disabled={!count('running')} onClick={() => state.tasks.filter(t => match(t, 'running')).forEach(t => safe('action', t.id, 'pause'))}>
-          <Pause size={15} />暂停下载任务
+        <Button disabled={!pausable.length} onClick={() => bulk(pausable, 'pause')}>
+          <Pause size={15} />全部暂停
         </Button>
-        <Button disabled={!count('attention')} onClick={() => state.tasks.filter(t => t.status === 'failed').forEach(t => safe('action', t.id, 'retry'))}>
+        <Button disabled={!count('paused')} onClick={() => bulk(state.tasks.filter(t => t.status === 'paused'), 'resume')}>
+          <Play size={15} />全部继续
+        </Button>
+        <Button disabled={!state.tasks.some(t => t.status === 'failed' && t.error?.category !== 'wechat-connect')} onClick={() => bulk(state.tasks.filter(t => t.status === 'failed' && t.error?.category !== 'wechat-connect'), 'retry')}>
           <RotateCw size={15} />重试失败任务
         </Button>
       </div>
-      {removal.toolbar(visible)}
+      {!!state.tasks.length && removal.toolbar(visible.slice(0, limit))}
       {removal.dialog}
 
       <div className={`task-layout ${detail ? 'with-detail' : ''}`}>
         <div className="task-list">
-          {visible.length ? visible.map(t => {
-            const p = t.progress;
-            const ratio = p.total ? Math.min(100, Math.round(p.bytes / p.total * 100)) : null;
+          {visible.length ? visible.slice(0, limit).map(t => {
+            const p = t.progress || {};
+            const ratio = progressPercent(p);
             return (
               <section key={t.id} className={`panel task-row ${detailId === t.id ? 'picked' : ''}`}>
                 {removal.checkbox(t)}
@@ -845,20 +1004,22 @@ function Tasks({ initialFilter, state, safe, perform, notify, accounts, newDownl
                   </p>
                 </div>
                 <div className="task-actions">
-                  {['downloading', 'processing'].includes(t.status) ? (
+                  {t.status === 'failed' && t.error?.category === 'wechat-connect' ? (
+                    <Button title="使用微信和已配置的临时网络设置" onClick={() => safe('action', t.id, 'connect-retry')}>连接微信并重试</Button>
+                  ) : ['downloading', 'processing'].includes(t.status) ? (
                     <Button onClick={() => safe('action', t.id, 'pause')}><Pause size={15} />暂停</Button>
                   ) : ['failed', 'cancelled', 'paused'].includes(t.status) ? (
-                    <Button onClick={() => (t.error?.category === 'auth' ? accounts(t.item.platform) : safe('action', t.id, t.status === 'paused' ? 'resume' : 'retry'))}>
-                      {t.error?.category === 'auth' ? <LogIn size={15} /> : <RotateCw size={15} />}
-                      {t.error?.category === 'auth' ? '去登录' : t.status === 'paused' && t.item.platform === '视频号' ? '重新下载' : t.status === 'paused' ? '继续' : '重试'}
+                    <Button onClick={() => (['auth','verification'].includes(t.error?.category) ? accounts(t.item.platform) : safe('action', t.id, t.status === 'paused' ? 'resume' : 'retry'))}>
+                      {['auth','verification'].includes(t.error?.category) ? <LogIn size={15} /> : <RotateCw size={15} />}
+                      {t.error?.category === 'verification' ? '去验证' : t.error?.category === 'auth' ? '去登录' : t.status === 'paused' && t.item.platform === '视频号' ? '重新下载' : t.status === 'paused' ? '继续' : '重试'}
                     </Button>
                   ) : t.status === 'completed' ? (
                     <Button onClick={() => safe('locateFile', t.item.key)}><FolderOpen size={15} />定位文件</Button>
                   ) : (
                     <Button onClick={() => safe('action', t.id, 'cancel')}><X size={15} />取消</Button>
                   )}
-                  {t.status === 'failed' && t.error?.category === 'auth' && (
-                    <button className="text-button" onClick={() => safe('action', t.id, 'retry')}>登录后重试</button>
+                  {t.status === 'failed' && ['auth','verification'].includes(t.error?.category) && (
+                    <button className="text-button" onClick={() => safe('action', t.id, 'retry')}>{t.error?.category === 'verification' ? '验证后重试' : '登录后重试'}</button>
                   )}
                   <div className="page-heading-actions">
                     <button className="text-button" onClick={() => setDetailId(t.id)}>查看详情</button>
@@ -877,6 +1038,7 @@ function Tasks({ initialFilter, state, safe, perform, notify, accounts, newDownl
               />
             </section>
           )}
+          {visible.length > limit && <Button onClick={() => setLimit(n => n + 60)}>显示更多任务（已显示 {limit} / {visible.length}）</Button>}
         </div>
 
         {detail && (
@@ -933,6 +1095,7 @@ function MediaLibrary({ onVideo, state, safe, perform, notify, newDownload, tran
   const removal = useRecordRemoval('media', state.media, perform, notify);
   const [query, setQuery] = useState('');
   const [platform, setPlatform] = useState('全部平台');
+  const [limit, setLimit] = useState(60);
   const [author, setAuthor] = useState('全部作者');
   const [collection, setCollection] = useState('全部合集');
   const [time, setTime] = useState('all');
@@ -941,6 +1104,7 @@ function MediaLibrary({ onVideo, state, safe, perform, notify, newDownload, tran
   const [edit, setEdit] = useState(null);
   const [tagText, setTagText] = useState('');
 
+  useEffect(() => setLimit(60), [query, platform, author, collection, time, sort]);
   const authors = [...new Set(state.media.map(m => m.author).filter(Boolean))];
   const collections = [...new Set(state.media.map(m => m.collection).filter(Boolean))];
   const hasFilters = platform !== '全部平台' || author !== '全部作者' || collection !== '全部合集' || time !== 'all' || query.trim() !== '';
@@ -1015,14 +1179,14 @@ function MediaLibrary({ onVideo, state, safe, perform, notify, newDownload, tran
         </div>
       </section>
 
-      {removal.toolbar(media)}
+      {!!state.media.length && removal.toolbar(media.slice(0, limit))}
       {removal.dialog}
 
       <p className="result-count">找到 {media.length} 个视频</p>
 
       {media.length ? (
         <div className={grid ? 'media-grid' : 'media-list'}>
-          {media.map(m => (
+          {media.slice(0, limit).map(m => (
             <article className="panel media-card" key={m.id} data-media-id={m.id} data-media-type="video" data-media-title={m.title}>
               <div className="media-card-top">
                 <label className="media-record-select">{removal.checkbox(m)}选择</label>
@@ -1070,6 +1234,7 @@ function MediaLibrary({ onVideo, state, safe, perform, notify, newDownload, tran
               </div>
             </article>
           ))}
+          {media.length > limit && <Button className="load-more" onClick={() => setLimit(n => n + 60)}>显示更多视频（已显示 {limit} / {media.length}）</Button>}
         </div>
       ) : (
         <section className="panel">
@@ -1112,12 +1277,16 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
 
   const visible = state.accounts.filter(a => filter === '全部平台' || a.platform === filter);
   const browserLogin = useAccountBrowserLogin(perform, notify);
+  const youtube = filter === 'YouTube';
+  const steps = youtube
+    ? ['打开浏览器登录窗口', '在 YouTube 点「登录」，完成 Google 验证', '看到右上角头像后，关闭这个窗口', '回到这里点「检测登录」']
+    : ['选择平台并添加账号', '本人在官网完成登录', '返回软件确认登录状态', 'YouTube 请关闭登录窗口后手动检测'];
 
   return (
     <>
       <Heading
         title="账号管理"
-        subtitle="统一管理各平台本机登录会话，采集与下载自动复用"
+        subtitle="管理本机账号和网页登录，查看各平台的验证状态"
         action={
           <Button variant="primary" onClick={() => { setPlatform(filter === '全部平台' ? '视频号' : filter); setAdding(true); }}>
             <Plus size={16} />添加账号
@@ -1125,7 +1294,16 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
         }
       />
 
-      <ExternalBrowserStatus perform={perform} accounts={state.accounts} />
+      {youtube ? <section className="panel youtube-login-notice" aria-label="YouTube 登录说明">
+        <ShieldCheck size={23}/>
+        <div><h2>使用独立浏览器登录 YouTube</h2>
+          <p>登录时由你操作 Chrome 或 Edge，软件不连接登录页面。看到头像后关闭该窗口，再点「检测登录」。</p>
+          <details><summary>Google 提示「此浏览器或应用可能不安全」</summary>
+            <p>请关闭被拒绝的页面，换用另一款已更新的浏览器。确认已允许 JavaScript，保留账号安全验证。工作电脑仍受限时请联系管理员。</p>
+            <button className="text-button" onClick={()=>safe('openGuide','googleLogin')}>查看 Google 官方说明 <ExternalLink size={13}/></button>
+          </details>
+        </div>
+      </section> : <ExternalBrowserStatus perform={perform} accounts={state.accounts} />}
 
       <div className="task-tabs account-tabs">
         {['全部平台', ...PLATFORMS].map(p => {
@@ -1146,23 +1324,26 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
               <div className="account-info">
                 <h3>
                   {a.name}
-                  {a.active && <Badge tone="blue">下载使用中</Badge>}
-                  <Badge tone={a.status === '需要重新登录' ? 'amber' : a.status === '最近解析成功' ? 'green' : ''}>{a.status}</Badge>
+                  {a.active && <Badge tone="blue">{a.platform==='YouTube'?'当前账号':'下载使用中'}</Badge>}
+                  <Badge tone={a.pendingYoutubeBrowser || a.status === '需要重新登录' ? 'amber' : ['最近解析成功','网页登录已确认'].includes(a.status) ? 'green' : ''}>{a.pendingYoutubeBrowser?'待检测':a.status}</Badge>
                 </h3>
                 <p>
                   <Platform name={a.platform} />
-                  <span>{a.message || '在官方窗口完成登录，再保存本机会话'}</span>
+                  <span>{a.pendingYoutubeBrowser
+                    ? '在 '+(a.pendingYoutubeBrowser==='edge'?'Edge':'Chrome')+' 完成登录，看到头像后关闭该窗口，再点「检测登录」。'
+                    : a.message || (a.platform==='YouTube'?'独立窗口登录。登录后关闭窗口，回到这里检测。':'在官方窗口完成登录，再保存本机会话')}</span>
                 </p>
                 <small>
-                  {a.lastVerified ? `最近解析成功：${date(a.lastVerified)}` : a.lastSync ? `会话保存于：${date(a.lastSync)}` : '尚未保存登录会话'}
+                  {a.lastVerified ? (a.youtubeBrowser?'上次确认网页登录 ':'最近解析成功：')+date(a.lastVerified) : a.lastSync ? `会话保存于：${date(a.lastSync)}` : '尚未保存登录会话'}
                 </small>
               </div>
               <div className="account-actions">
                 <AccountBrowserActions account={a} login={browserLogin} />
                 <div className="account-actions-links">
-                  {!a.active && <button className="text-button" onClick={() => safe('accountAction', a.id, 'select')}>设为下载账号</button>}
+                  {!a.active && <button className="text-button" onClick={() => safe('accountAction', a.id, 'select')}>{a.platform==='YouTube'?'设为当前账号':'设为下载账号'}</button>}
                   <button
                     className="text-button"
+                    disabled={!!a.pendingYoutubeBrowser}
                     onClick={async () => {
                       try {
                         const r = await perform('importAccount', a.id);
@@ -1191,12 +1372,12 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
 
         <aside className="panel account-guide">
           <h2>登录怎么操作</h2>
-          {['选择平台并添加账号', '在打开的官方网页中完成登录', '返回软件自动检测并保存会话', '后续下载与采集自动复用会话'].map((t, i) => (
+          {steps.map((t, i) => (
             <div className="guide-step" key={t}><b>{i + 1}</b><span>{t}</span></div>
           ))}
           <div className="soft-note">
             <CircleHelp size={16} />
-            <span>浏览器已接入仅表示连接可用；平台登录状态以检测与实际采集结果为准。</span>
+            <span>{youtube?'检测只检查 YouTube 首页的登录标志。搜索、评论可复用网页登录。下载引擎独立验证，软件不会从浏览器导出凭据。':'浏览器接入后仍需确认平台登录。不同平台对网页访问和下载的要求可能不同。'}</span>
           </div>
         </aside>
       </div>
@@ -1244,7 +1425,7 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
             账号备注
             <input className="full-input" autoFocus placeholder="例如：工作账号、素材账号" value={name} maxLength={40} onChange={e => setName(e.target.value)} />
           </label>
-          <p className="hint">同一平台可添加多个账号，每个平台选一个用于下载。</p>
+          <p className="hint">{platform==='YouTube'?'将打开独立浏览器。登录后关闭该窗口，回到软件点「检测登录」。':'同一平台可添加多个账号，每个平台选一个用于下载。'}</p>
           <div className="modal-actions">
             <Button onClick={() => setAdding(false)}>取消</Button>
             <Button
@@ -1252,6 +1433,7 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
               onClick={async () => {
                 try {
                   const a = await perform('addAccount', platform, name);
+                  if(platform==='YouTube')setFilter(platform);
                   setAdding(false);
                   setName('');
                   await browserLogin.open(a);

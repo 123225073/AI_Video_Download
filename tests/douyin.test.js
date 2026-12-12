@@ -11,6 +11,7 @@ test('抖音官方分享域名与桌面地址转换，拒绝仿冒域名、凭�
   assert.equal(douyinUrl('https://www.iesdouyin.com/share/user/creatorA/?from=share'), 'https://www.douyin.com/user/creatorA');
   assert.equal(douyinUrl('https://www.iesdouyin.com/share/video/123/'), 'https://www.douyin.com/video/123');
   assert.equal(douyinUrl('https://www.douyin.com/?modal_id=123'), 'https://www.douyin.com/video/123');
+  assert.equal(douyinUrl('https://www.douyin.com/user/creatorA?modal_id=123'), 'https://www.douyin.com/video/123');
   assert.throws(() => douyinUrl('https://user:secret@www.douyin.com/video/123'));
   assert.throws(() => douyinUrl('https://www.douyin.com:444/video/123'));
 });

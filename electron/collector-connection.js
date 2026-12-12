@@ -366,7 +366,7 @@ export class CollectorConnection {
     }while(Date.now()<deadline);
     throw new Error(pageOnline?this.adapterMessage(required)+'；原网络将自动恢复':pageBootstrap&&pageBootstrap.status!=='not-found'?pageBootstrap.message+'；尚未接入采集组件，原网络将自动恢复':'微信视频号页面尚未连接，原网络将自动恢复；请打开视频号页面后重试');
   }
-  async withConnection(signal,operation,required=adapterCapabilities) {
+  async withConnection(signal,operation,required=adapterCapabilities,{ quiet = false } = {}) {
     required=requiredCapabilities(required);
     if(this.closed) throw new Error('应用正在退出');
     if(signal?.aborted)throw new Error('CANCELLED');
@@ -377,6 +377,10 @@ export class CollectorConnection {
     if(!this.config().enabled) throw new Error('请先在视频号连接中启用作者作品读取');
     if(this.ending) await this.ending;
     if(this.state.phase==='error') throw new Error('上次网络恢复尚未完成，请先在视频号连接中恢复原网络');
+    // A background download can borrow a live session, never initiate a
+    // certificate, proxy change, page refresh or native app launch.
+    if(quiet && (!this.started || this.state.phase !== 'connected' || !this.status().allowed))
+      throw new Error('WECHAT_CONNECT_REQUIRED');
     if(!this.started)await this.prepare();
     if(!this.status().allowed) {if(!this.approving)this.approving=this.allow().finally(()=>this.approving=null);if(!await abortable(this.approving,signal))throw new Error('尚未确认微信自动连接，请在视频号连接中完成首次确认');}
     // Preparation/confirmation can outlive a previous task's final restoration.
@@ -395,6 +399,7 @@ export class CollectorConnection {
           await this.finish();
         }
       }
+      if(quiet && !this.started)throw new Error('WECHAT_CONNECT_REQUIRED');
       if(!this.started){this.controller=new AbortController();this.startedRequired=required;this.started=this.begin(this.controller.signal,required);}
       await abortable(this.started,signal); if(signal?.aborted) throw new Error('CANCELLED');
       // Each joining task checks any additional capability before it runs. Do

@@ -1,17 +1,37 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { command } from './process-output.js';
 export { command, stopProcess } from './process-output.js';
 import { platformOf, validSource, cleanName, mediaKey, safeLog, classifyError } from './core.js';
 import { thumbnailUrl } from './thumbnail.js';
 import { wechatFeedId, wechatVideoLocator } from './wechat-creators.js';
 
+export function videoFormat(quality) {
+  if (quality === 'best') return 'bv*+ba/b';
+  const limit = Number(quality);
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('请选择有效的视频画质');
+  // 1080p includes both 1920×1080 and 1080×1920. Prefer the short edge
+  // for portrait streams before checking lower-resolution landscape options.
+  // An unknown dimension never counts as proof that a stream fits.
+  const width = `[width>0][width<=${limit}]`;
+  const height = `[height>0][height<=${limit}]`;
+  return [`[aspect_ratio<1]${width}`, height, width]
+    .map(filter => `bv*${filter}+ba/b${filter}`).join('/');
+}
+
 export class Engine {
   constructor(bin, accounts, wechat) { this.bin = bin; this.accounts = accounts; this.wechat = wechat; }
   async douyinInfo(url, accountId, signal) {
+    const timeout = AbortSignal.timeout(45000);
+    const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    bounded.throwIfAborted();
     const browser = this.douyinBrowser();
-    try { return await browser.videoInfo(url, accountId, signal || AbortSignal.timeout(45000)); }
+    try { return await browser.videoInfo(url, accountId, bounded); }
+    catch (error) {
+      if (timeout.aborted && !signal?.aborted) throw new Error('network 抖音页面响应超时');
+      throw error;
+    }
     finally { browser.close(); }
   }
   async arguments(platform, accountId) {
@@ -19,7 +39,7 @@ export class Engine {
     if (platform !== '视频号') { const cookie = await this.accounts?.cookieFile(platform, accountId); if (cookie) args.push('--cookies', cookie); }
     return args;
   }
-  async parse(url, { limit = 30, signal, allowCollector = true, sourceItem } = {}) {
+  async parse(url, { limit = 30, signal, allowCollector = true, sourceItem, quiet = false } = {}) {
     validSource(url);
     const platform = platformOf(url);
     const account = this.accounts?.active(platform);
@@ -38,7 +58,7 @@ export class Engine {
       if ((collected || !account?.lastSync) && this.wechat.collector?.config().enabled) {
         const selected=locator||(collected?{url,acquisition:'wechat-collector',sourceId,objectNonceId:wechatFeedId(source.searchParams.get('nid'))||source.searchParams.get('nid')||'',creatorId:source.searchParams.get('username')||undefined}:{url});
         const run=async()=>{const result=await this.wechat.collector.resolve(selected,signal);return {url,platform,title:result.info.title,total:1,complete:true,items:[{...this.item(result.info,url,platform),acquisition:'wechat-collector',objectNonceId:result.objectNonceId}]};};
-        return this.wechat.connection ? this.wechat.connection.withConnection(signal,run,['detail']) : run();
+        return this.wechat.connection ? this.wechat.connection.withConnection(signal,run,['detail'],{ quiet }) : run();
       }
       if(collected)throw new Error('请在设置启用视频号采集连接，搜索作品使用该连接取得原素材');
       if (!account?.lastSync) throw new Error('WECHAT_LOGIN_REQUIRED');
@@ -99,10 +119,62 @@ export class Engine {
     };
     item.key = mediaKey(item); return item;
   }
-  async verify(file, signal) {
-    const info = JSON.parse(await command(path.join(this.bin, 'ffmpeg', 'ffprobe.exe'), ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file], { signal }));
-    if (!info.streams?.some(s => s.codec_type === 'video') || !fs.statSync(file).size) throw new Error('INVALID_MEDIA ffprobe');
-    return { size: fs.statSync(file).size, duration: Number(info.format?.duration || 0), height: info.streams.find(s => s.codec_type === 'video')?.height || null };
+  async probe(file, signal, fields, options = []) {
+    let partial = false;
+    try {
+      const output = await command(path.join(this.bin, 'ffmpeg', 'ffprobe.exe'), ['-v', 'error', ...options, '-show_entries', fields, '-of', 'json', file], {
+        signal, onLine: line => { if (/partial file/i.test(line)) partial = true; }
+      });
+      if (partial) throw new Error('partial file');
+      return JSON.parse(output);
+    } catch (error) {
+      // Missing components, cancellations and timeouts do not prove a file is bad.
+      if (signal?.aborted || error.code || /timed out|permission denied/i.test(error.message)) throw error;
+      throw new Error('INVALID_MEDIA ffprobe 无法读取视频');
+    }
+  }
+  async verifyTail(file, signal, stat, video, seek) {
+    const select = ['-select_streams', String(video.index), '-count_packets'];
+    const frames = Number(video.nb_frames);
+    const canCount = stat.size <= 32 * 1024 * 1024 && Number.isSafeInteger(frames) && frames > 0;
+    // A seek can occasionally return an empty stream with no ffprobe error.
+    // Confirm it on the unchanged file, never retry explicit corruption.
+    for (const wait of [0, 180, 500]) {
+      if (wait) await delay(wait, undefined, { signal });
+      const full = wait > 0 && canCount;
+      const args = full ? select : [...select, '-read_intervals', `${seek.toFixed(6)}%`];
+      const result = await this.probe(file, signal, 'stream=nb_read_packets', args);
+      signal?.throwIfAborted();
+      const current = fs.statSync(file, { throwIfNoEntry: false });
+      if (!current?.isFile() || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs || current.ino !== stat.ino) {
+        throw new Error('INVALID_MEDIA 校验期间视频文件发生变化');
+      }
+      const packets = Number(result?.streams?.[0]?.nb_read_packets);
+      if (!Number.isSafeInteger(packets) || packets <= 0) continue;
+      if (full && packets !== frames) throw new Error('INVALID_MEDIA 视频数据包数量与文件头不符');
+      return;
+    }
+    throw new Error('INVALID_MEDIA 缺少视频尾部数据');
+  }
+  async verify(file, signal, expectAudio = false) {
+    signal?.throwIfAborted();
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile() || !stat.size) throw new Error('INVALID_MEDIA 文件为空或已丢失');
+    const fields = 'stream=index,codec_name,codec_type,width,height,start_time,duration,nb_frames:stream_disposition=attached_pic:format=format_name,duration';
+    const info = await this.probe(file, signal, fields);
+    const streams = Array.isArray(info?.streams) ? info.streams : [];
+    const video = streams.find(s => s.codec_type === 'video' && !s.disposition?.attached_pic && s.width > 0 && s.height > 0);
+    if (!video) throw new Error('INVALID_MEDIA 未找到有效视频轨道');
+    if (expectAudio && !streams.some(s => s.codec_type === 'audio' && s.codec_name)) throw new Error('INVALID_MEDIA 合并结果缺少原音轨');
+    // A fast-start MP4 can advertise its full length and both tracks even
+    // when half the file is missing. Probe packets from the last keyframe,
+    // using the video track's own end rather than a longer audio track.
+    const duration = Number(video.duration);
+    const seek = Number(video.start_time || 0) + duration - Math.min(1, duration / 3);
+    if (info.format?.format_name?.split(',').includes('mp4') && duration > 0 && Number.isFinite(seek) && seek > 0) {
+      await this.verifyTail(file, signal, stat, video, seek);
+    }
+    return { size: stat.size, duration: Number(info.format?.duration) || 0, height: video.height };
   }
   async download(task, directory, signal, progress) {
     fs.mkdirSync(directory, { recursive: true });
@@ -110,43 +182,44 @@ export class Engine {
       const run=()=>this.wechat.download(task,directory,signal,progress,this);
       if(task.options?.allowCollector===false){if(task.item.acquisition==='wechat-collector'&&!this.wechat.collector?.cached?.(task.item))throw Object.assign(new Error('已保存媒体地址不可用，请补充公开分享链接或本地视频'),{code:'VIDEO_SHARE_REQUIRED'});return run();}
       const collected=task.item.acquisition==='wechat-collector',cached=collected&&this.wechat.collector?.cached?.(task.item);
-      if(collected&&this.wechat.connection&&!cached)return this.wechat.connection.withConnection(signal,run,['detail']);
+      if(collected&&this.wechat.connection&&!cached)return this.wechat.connection.withConnection(signal,run,['detail'],{quiet: task.quietDownload === true});
       try{return await run();}catch(error){
         if(!cached||error.message!=='WECHAT_MEDIA_UNAVAILABLE'||!this.wechat.connection)throw error;
         signal?.throwIfAborted();this.wechat.collector.invalidate(task.item);
         progress({status:'downloading',message:'已保存的视频地址已失效，正在从微信重新获取'});
-        return this.wechat.connection.withConnection(signal,run,['detail']);
+        return this.wechat.connection.withConnection(signal,run,['detail'],{quiet: task.quietDownload === true});
       }
     }
     const args = await this.arguments(task.item.platform, task.item.accountId);
-    const cap = task.options.quality === 'best' ? '' : `[height<=${Number(task.options.quality)}]`;
-    const filename = `${task.item.key.slice(0, 12)}${task.options.force ? `-${task.id.slice(0, 8)}` : ''}-${task.options.quality}-${cleanName(task.item.title)}.%(ext)s`;
-    args.push('--no-playlist', '--no-overwrites', '--continue', '--retries', '1', '--fragment-retries', '1', '--newline', '--progress', '--no-simulate', '--format', `bv*${cap}+ba/b${cap}`, '--merge-output-format', 'mp4/mkv', '--output', path.join(directory, filename), '--progress-template', 'download:__FENGSHA_PROGRESS__:%(progress)j', '--print', 'after_move:__FENGSHA_FILE__:%(filepath)j');
+    const format = videoFormat(task.options.quality);
+    const filename = `${task.item.key.slice(0, 12)}${task.options.force ? `-${(task.fileId || task.id).slice(0, 8)}` : ''}-${task.options.quality}-${cleanName(task.item.title)}`;
+    // The destination and title are literals, even when they contain yt-dlp's "%" syntax.
+    const template = path.join(directory, filename).replaceAll('%', '%%') + '.%(ext)s';
+    args.push('--no-playlist', '--no-overwrites', '--continue', '--retries', '1', '--fragment-retries', '1', '--abort-on-unavailable-fragments', '--newline', '--progress', '--no-simulate', '--format', format, '--merge-output-format', 'mp4/mkv', '--output', template, '--progress-template', 'download:__FENGSHA_PROGRESS__:%(progress)j', '--print', 'before_dl:__FENGSHA_AUDIO__:%(acodec)j', '--print', 'after_move:__FENGSHA_FILE__:%(filepath)j');
     if (task.item.platform === 'B站' && task.item.part) args.push('--playlist-items', String(task.item.part));
-    let infoDirectory;
+    let input, finalFile = null, expectAudio = false;
     if (task.item.platform === '抖音' && this.douyinBrowser) {
       const data = await this.douyinInfo(task.item.url, task.item.accountId, signal);
       if (data.id !== task.item.sourceId || task.item.creatorId && data.channel_id !== task.item.creatorId) throw new Error('原视频或作者身份发生变化，已停止下载，请重新识别');
-      infoDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'fengsha-douyin-'));
-      const infoFile = path.join(infoDirectory, 'video.json');
-      fs.writeFileSync(infoFile, JSON.stringify(data), { mode: 0o600 });
-      args.push('--load-info-json', infoFile);
+      // Signed media URLs belong to this transfer only. Use yt-dlp's stdin
+      // protocol instead of persisting the URLs or putting them on the command line.
+      input = JSON.stringify(data);
+      args.push('--load-info-json', '-');
     } else args.push('--', task.item.url);
-    let finalFile = null;
-    try { await command(path.join(this.bin, 'yt-dlp.exe'), args, { signal, timeout: 60 * 60 * 1000, collectOutput: false, onLine: line => {
+    await command(path.join(this.bin, 'yt-dlp.exe'), args, { signal, input, timeout: 60 * 60 * 1000, collectOutput: false, onLine: line => {
       if (line.startsWith('__FENGSHA_PROGRESS__:')) {
         try { const p = JSON.parse(line.slice(21)); progress({ status: p.status === 'finished' ? 'processing' : 'downloading', bytes: p.downloaded_bytes || 0, total: p.total_bytes || p.total_bytes_estimate || null, speed: p.speed || null, eta: p.eta || null }); } catch { /* Non-numeric progress remains indeterminate. */ }
+      } else if (line.startsWith('__FENGSHA_AUDIO__:')) {
+        try { const codec = JSON.parse(line.slice('__FENGSHA_AUDIO__:'.length)); expectAudio = !!codec && !/^(?:none|na|unknown)$/i.test(codec); } catch { /* No audio metadata for some direct files. */ }
       } else if (line.startsWith('__FENGSHA_FILE__:')) {
         try { finalFile = JSON.parse(line.slice(17)); } catch { /* A missing final path is treated as failure. */ }
       } else if (/Merging|PostProcess/i.test(line)) progress({ status: 'processing' });
-    } }); } finally {
-      if (infoDirectory) { fs.unlinkSync(path.join(infoDirectory, 'video.json')); fs.rmdirSync(infoDirectory); }
-    }
+    } });
     if (!finalFile) throw new Error('下载结束但未获得完整文件路径');
     const relative = path.relative(directory, finalFile);
-    if (relative.startsWith('..') || path.isAbsolute(relative) || !fs.existsSync(finalFile)) throw new Error('下载文件路径异常');
+    if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('下载文件路径异常');
     progress({ status: 'processing' });
-    return { filePath: finalFile, ...(await this.verify(finalFile, signal)) };
+    return { filePath: finalFile, ...(await this.verify(finalFile, signal, expectAudio)) };
   }
   async environment() {
     const components = [['下载引擎', path.join(this.bin, 'yt-dlp.exe'), ['--version']], ['音视频合并工具', path.join(this.bin, 'ffmpeg', 'ffmpeg.exe'), ['-version']], ['媒体校验工具', path.join(this.bin, 'ffmpeg', 'ffprobe.exe'), ['-version']], ['YouTube JS运行环境', path.join(this.bin, 'node', 'node.exe'), ['--version']]];

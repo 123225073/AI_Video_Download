@@ -25,7 +25,7 @@ export function renderedComments(platform,sourceURL,expand=false,offset=0){
   }
   const cards=[...document.querySelectorAll(selector)].filter(visible);
   if(/验证码|安全限制|unusual traffic/i.test(document.title)||[...document.querySelectorAll('[class*="captcha"],iframe[src*="captcha"]')].some(visible))return {blocked:true,message:'官方评论页面要求验证，请完成后继续。',comments:[]};
-  if(platform==='YouTube'&&[...document.querySelectorAll('yt-playability-error-supported-renderers,ytd-enforcement-message-view-model,#error-screen')].some(e=>visible(e)&&/确认你不是聊天机器人|confirm you.re not a bot/i.test(textOf(e))))return {blocked:true,reason:'login',message:'YouTube 要求登录以确认不是机器人，请在官方评论窗口完成登录后继续；已有评论保留。',comments:[]};
+  if(platform==='YouTube'&&[...document.querySelectorAll('yt-playability-error-supported-renderers,ytd-enforcement-message-view-model,#error-screen')].some(e=>visible(e)&&/确认你不是聊天机器人|confirm you.re not a bot/i.test(textOf(e))))return {blocked:true,reason:'login',message:'YouTube 要求登录以确认不是机器人。请到「账号管理 → YouTube」用浏览器登录，完成检测后回来继续。已有评论保留。',comments:[]};
   const loginModal=[...document.querySelectorAll('.login-modal,[data-e2e="login-dialog"]')].find(visible),needsLogin=!!loginModal,deviceLimit=/设备登录超限/.test(textOf(loginModal));
   if(platform==='B站'&&document.querySelector('bili-comments')){
     const container=document.querySelector('bili-comments'),roots=[],visit=root=>{roots.push(root);for(const e of root.querySelectorAll('*'))if(e.shadowRoot)visit(e.shadowRoot);};visit(container.shadowRoot||container);
@@ -185,7 +185,8 @@ export class CommentWorkflow{
       if(!initial&&r.source.platform==='YouTube'){
         if((this.accounts.active(r.source.platform)?.id||null)!==r.accountId)throw Error('评论读取账号已切换，请重新读取');
         const current=this.browser.window.webContents.getURL?.();
-        if(current&&youtubeCommentContext(current,r.source.url).action==='restore')await this.browser.open(r.source.url,{id:r.id,platform:r.source.platform,accountId:r.accountId,detailId:r.source.id},c.signal,{reuse:true});
+        const changedBrowser=this.accounts.matchesBrowser?.(this.browser.window,r.source.platform,r.accountId)===false;
+        if(changedBrowser||current&&youtubeCommentContext(current,r.source.url).action==='restore')await this.browser.open(r.source.url,{id:r.id,platform:r.source.platform,accountId:r.accountId,detailId:r.source.id},c.signal,{reuse:!changedBrowser});
       }
       c.signal.throwIfAborted();let w=borrowed||this.browser.window;w.hide();let stagnant=0,serviceRetried=false,emptyRetried=false,offset=0;
       for(let i=0;i<40;i++){

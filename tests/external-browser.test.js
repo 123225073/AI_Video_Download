@@ -56,6 +56,55 @@ class Socket extends EventTarget{
  close(){if(this.readyState===3)return;this.readyState=3;this.dispatchEvent(new Event('close'));}
 }
 const manager=()=>new ExternalBrowser({read,discover:false,WebSocketImpl:Socket,timeoutMs:100,connectTimeoutMs:100});
+test('Chrome 冷启动只重试明确未创建的隐藏页，不激活或打开可见页',async()=>{
+ let attempts=0;
+ class WarmingSocket extends Socket{
+  send(raw){
+   const command=JSON.parse(raw);
+   if(command.method==='Target.createTarget'){
+    assert.equal(command.params.hidden,true);
+    if(!attempts++){
+      queueMicrotask(()=>this.message({id:command.id,error:{message:'Hidden target can be created only when remote debugging is enabled'}}));
+      return;
+    }
+   }
+   super.send(raw);
+  }
+ }
+ const managed={ensure:async()=>({available:true,socketURL:'ws://127.0.0.1:10000/devtools/browser/test'}),cancelPending(){}};
+ const browser=new ExternalBrowser({managed,WebSocketImpl:WarmingSocket,timeoutMs:100,connectTimeoutMs:100});
+ const tab=await browser.open('https://www.douyin.com/',{platform:'抖音',hidden:true});
+ assert.equal(attempts,2);
+ assert.equal(browser.tabs.size,1);
+ await tab.show();assert.equal(Socket.instances.at(-1).commands.some(c=>c.method==='Target.activateTarget'),false);
+ await browser.close();
+});
+test('YouTube 首页检测只在独立无窗口进程使用普通后台页面，不启用网络监听或抢焦点',async()=>{
+ const managed={ensure:async()=>({available:true,headless:true,socketURL:'ws://127.0.0.1:10000/devtools/browser/test'}),cancelPending(){}};
+ const browser=new ExternalBrowser({managed,WebSocketImpl:Socket,timeoutMs:100,connectTimeoutMs:100});
+ const tab=await browser.open('https://www.youtube.com/',{platform:'YouTube',hidden:true,inspectOnly:true});
+ await tab.show();await tab.close();
+ const commands=Socket.instances.at(-1).commands;
+ assert.deepEqual(commands.find(x=>x.method==='Target.createTarget').params,{url:'about:blank',background:true});
+ assert.ok(!commands.some(x=>['Network.enable','Runtime.enable','Target.activateTarget'].includes(x.method)));
+ await browser.close();
+});
+test('download targets have no tab strip entry and cannot activate over an explicit login',async()=>{
+ const browser=manager();
+ const login=await browser.open('https://www.douyin.com/',{platform:'抖音'});
+ await login.show();
+ const download=await browser.open('https://www.douyin.com/video/123',{platform:'抖音',hidden:true});
+ await download.show();
+ await download.close();
+ const commands=Socket.instances.at(-1).commands;
+ const targets=commands.filter(c=>c.method==='Target.createTarget');
+ assert.equal(targets[0].params.hidden,undefined);
+ assert.deepEqual(targets[1].params,{url:'about:blank',background:true,hidden:true});
+ assert.deepEqual(commands.filter(c=>c.method==='Target.activateTarget').map(c=>c.params.targetId),[login.targetId]);
+ assert.deepEqual(commands.filter(c=>c.method==='Target.closeTarget').map(c=>c.params.targetId),[download.targetId]);
+ assert.equal(login.closed,false);
+ await browser.close();
+});
 test('native CDP creates only its own targets, keeps Chrome default profile, evaluates DOM and closes only owned tabs',async()=>{
  const browser=manager();const tab=await browser.open('https://www.youtube.com/watch?v=vUno6VvDnGk',{platform:'YouTube'});
  const socket=Socket.instances.at(-1);assert.equal((await browser.status()).available,true);

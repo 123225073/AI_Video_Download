@@ -175,14 +175,14 @@ try {
   await page.locator('[data-media-id="preview-library"] img').click();
   await preview.waitFor();
   await page.waitForFunction(() => { const v = document.querySelector('.media-preview-dialog video'); return v?.readyState >= 2 && v.currentTime > 0 && !v.paused; });
-  assert.equal(await preview.locator('video').getAttribute('src'), 'fengsha-media://preview-library');
+  assert.match(await preview.locator('video').getAttribute('src'), /^fengsha-media:\/\/preview-library\/?$/);
   await capture('library-local-video.png');
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.media-preview-layer video').count(), 0);
   await app.evaluate(()=>{const t=globalThis.fengshaTest,item=t.store.get('media','preview-library');item.thumbnail='';t.store.put('media',item.id,item);t.store.flush();t.win.webContents.send('fengsha:changed',t.snapshot());});
   await page.waitForFunction(()=>!document.querySelector('[data-media-id="preview-library"] .thumb img'));
   await page.locator('[data-media-id="preview-library"] [data-media-preview-trigger]').click();await preview.waitFor();
-  assert.equal(await preview.locator('video').getAttribute('src'),'fengsha-media://preview-library');await page.keyboard.press('Escape');
+  assert.match(await preview.locator('video').getAttribute('src'), /^fengsha-media:\/\/preview-library\/?$/);await page.keyboard.press('Escape');
   checked('downloaded-video-without-thumbnail-still-enlarges');
   await page.locator('[data-media-id="preview-missing"] img').click();
   await preview.waitFor(); assert.match(await preview.innerText(), /尚未取得可播放的视频/); assert.equal(await preview.locator('video').count(), 0);

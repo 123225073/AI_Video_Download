@@ -20,6 +20,7 @@ try {
   const page = await application.firstWindow(); page.on('pageerror', e => errors.push(e.message));
   await page.getByRole('heading', { name: '链接下载', exact: true }).waitFor();
   await application.evaluate(async ({ app }, directory) => { const t = globalThis.fengshaTest; t.store.put('settings', 'main', { ...t.store.settings(), savePath: directory, concurrency: 1 }); t.store.flush(); t.accounts.add('B站', '验收测试账号（未登录）'); }, path.join(output, 'downloads'));
+  await page.waitForFunction(dir => document.querySelector('.defaults-inline-item .path')?.textContent === dir, path.join(output, 'downloads'), {timeout:5000});
   await page.getByLabel('视频链接').fill(url); await page.getByRole('button', { name: '识别视频 / 合集', exact: true }).click();
   await page.getByRole('button', { name: '查看内容', exact: true }).waitFor({ timeout: 90000 });
   await page.screenshot({ path: path.join(output, '01-新建下载.png') }); result.uiPages.push('新建下载');
@@ -69,6 +70,49 @@ try {
     return { persisted, isolated, expiredBlocked };
   }, sessionIds);
   assert.ok(sessions.persisted); assert.ok(sessions.isolated); assert.ok(sessions.expiredBlocked); result.sessionsPersisted = true; result.sessionsIsolated = true; result.expiredSessionBlocked = true;
+  // A user can cancel even a stalled parse. Partial results must never
+  // trigger direct download, and the next parse must remain usable.
+  const home = await application.firstWindow();
+  const input = home.getByLabel('视频链接', {exact:true});
+  const direct = home.getByRole('button',{name:'直接下载',exact:true});
+  const opened = [];
+  application.on('window', () => opened.push('window'));
+  await application.evaluate(() => {
+    const engine = globalThis.fengshaTest.engine, original = engine.parse.bind(engine);
+    engine.parse = async (url, options) => {
+      if (!url.endsWith('stall.mp4')) return original(url,options);
+      return new Promise((_,reject) => options.signal.addEventListener('abort',()=>reject(Error('CANCELLED')),{once:true}));
+    };
+  });
+  await input.fill(url.replace('fengsha-test','stall'));
+  await direct.click();
+  await home.getByRole('button',{name:'停止识别'}).click();
+  await home.getByText(/已停止识别/).waitFor({timeout:8000});
+  assert.equal((await application.evaluate(()=>globalThis.fengshaTest.snapshot())).tasks.length,1);
+  await input.fill(url.replace('fengsha-test','direct-test'));
+  await direct.click();
+  await home.locator('.result-row').getByText('定位文件',{exact:true}).waitFor({timeout:60000});
+  const saved = await application.evaluate(()=>globalThis.fengshaTest.snapshot());
+  assert.equal(saved.tasks.length,2);
+  assert.equal(saved.media.length,2);
+  assert.ok(saved.media.every(m=>m.exists && m.filePath.startsWith(path.join(output,'downloads'))));
+  assert.deepEqual(fs.readFileSync(saved.media[0].filePath),fs.readFileSync(fixture));
+  assert.equal(await home.locator('.sidebar [aria-current=page]').getAttribute('aria-label'),'链接下载');
+  await home.getByRole('button',{name:'批量链接'}).click();
+  await input.fill(url.replace('fengsha-test','batch-a')+'\n'+url.replace('fengsha-test','batch-b'));
+  await home.getByRole('button',{name:'批量下载',exact:true}).click();
+  await home.waitForFunction(()=>document.querySelectorAll('.result-row').length===2 &&
+    [...document.querySelectorAll('.result-row')].every(row=>row.textContent.includes('定位文件')),null,{timeout:90000});
+  const batch = await application.evaluate(()=>globalThis.fengshaTest.snapshot());
+  assert.equal(batch.media.length,4);
+  assert.equal(batch.tasks.length,4);
+  assert.deepEqual(opened,[]);
+  for(const m of batch.media) assert.deepEqual(fs.readFileSync(m.filePath),fs.readFileSync(fixture));
+  result.directDownload = result.batchDownload = result.cancelParse = result.noExtraWindows = true;
   assert.deepEqual(errors, []); result.rendererErrors = errors; result.ok = true;
-} catch (e) { result.ok = false; result.error = String(e.stack || e); process.exitCode = 1; }
+} catch (e) {
+  const current = await application?.firstWindow().catch(()=>null);
+  result.lastScreen = await current?.locator('main').innerText({timeout:2000}).catch(()=>null);
+  result.rendererErrors = errors;
+  result.ok = false; result.error = String(e.stack || e); process.exitCode = 1; }
 finally { if (application) await application.close().catch(() => {}); server.close(); fs.writeFileSync(path.join(output, 'result.json'), JSON.stringify(result, null, 2)); console.log(JSON.stringify(result, null, 2)); }

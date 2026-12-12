@@ -1152,6 +1152,18 @@
 .external-browser-mode .hint { margin: 0; flex: 1; min-width: 240px; }
 
 .account-layout { grid-template-columns: minmax(0, 1fr) 268px; gap: 18px; }
+.youtube-login-notice { display:flex; gap:13px; padding:17px 19px; margin-bottom:16px; align-items:flex-start; }
+.youtube-login-notice > svg { flex-shrink:0; color:var(--accent, #087d72); }
+.youtube-login-notice h2 { font-size:15px; color:var(--ink); margin:0 0 5px; }
+.youtube-login-notice p { font-size:13px; line-height:1.7; color:var(--muted); }
+.youtube-login-notice summary { font-size:12px; cursor:pointer; color:#107366; margin:8px 0 0; }
+.youtube-login-notice details[open] p { margin:6px 0; }
+.youtube-login-options { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:4px 12px; }
+.account-row:has(.youtube-login-actions) .account-info { min-width:0; overflow-wrap:anywhere; }
+.account-row:has(.youtube-login-actions) .account-info p { white-space:normal; line-height:1.65; }
+.account-row:has(.youtube-login-actions) .account-info p>span:last-child { white-space:normal; text-overflow:clip; overflow:visible; }
+.account-row:has(.youtube-login-actions) .account-actions { flex:0 0 min(45%,230px); }
+.account-row .youtube-login-actions .account-browser-error { font-size:12px; line-height:1.55; text-align:left; white-space:normal; }
 .account-row { padding: 16px 18px; gap: 14px; border-radius: 13px; }
 .account-info h3 { font-size: 14px; color: var(--ink); }
 .account-info .badge { font-size: 11px; padding: 2px 7px; }

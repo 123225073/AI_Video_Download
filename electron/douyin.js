@@ -7,8 +7,8 @@ export function douyinUrl(source) {
   if (url.port) throw new Error('抖音官方链接不能带自定义端口');
   const video = url.pathname.match(/^\/(?:share\/)?video\/(\d+)\/?$/)?.[1] || url.searchParams.get('modal_id');
   const user = url.pathname.match(/^\/(?:share\/)?user\/([\w.-]+)\/?$/)?.[1];
-  if (user) return `https://www.douyin.com/user/${user}`;
   if (video && /^\d+$/.test(video)) return `https://www.douyin.com/video/${video}`;
+  if (user) return `https://www.douyin.com/user/${user}`;
   return url.href;
 }
 

@@ -45,12 +45,12 @@ export function useAccountBrowserLogin(perform,notify){
     catch(e){if(mounted.current)setErrors(old=>({...old,[account.id]:e.message}));return null;}
     finally{pending.current=false;if(mounted.current)setBusy(null);}
   }
-  async function open(account,embedded=false){
+  async function open(account,embedded=false,kind){
     return act(account,embedded?'embedded':'open',async()=>{
-      const result=await perform(embedded?'login':'openExternalLogin',account.id);
+      const result=await perform(embedded?'login':'openExternalLogin',account.id,...(kind?[kind]:[]));
       if(!embedded&&result?.opened!==true)throw Error(result?.message||'Chrome 登录页尚未打开，请检查浏览器接入后重试。');
       if(mounted.current)setOpened(old=>new Set([...old,account.id]));
-      if(!embedded)awaiting.current.set(account.id,account);else awaiting.current.delete(account.id);
+      if(!embedded&&!result?.manual&&account.platform!=='YouTube')awaiting.current.set(account.id,account);else awaiting.current.delete(account.id);
       notify(result?.message||(embedded?'请在内置官方窗口完成登录，再回到本页检测。':'请在本工具打开的 Chrome 标签中完成官方登录，再回到本页点击“完成登录并检测”。'));
       return result;
     });
@@ -66,7 +66,15 @@ export function useAccountBrowserLogin(perform,notify){
     });
   }
   onReturn.current=async()=>{if(pending.current)return;for(const account of awaiting.current.values()){if(!mounted.current)return;await complete(account,true);}};
-  return {busy,errors,opened,open,complete};
+  async function cancelYoutube(account){
+    return act(account,'cancel',async()=>{
+      await perform('accountAction',account.id,'cancel-youtube-login');
+      awaiting.current.delete(account.id);
+      setOpened(old=>{const next=new Set(old);next.delete(account.id);return next;});
+      notify('已取消本次检测，原有资料保留。登录窗口可自行关闭。');
+    });
+  }
+  return {busy,errors,opened,open,complete,cancelYoutube};
 }
 
 export function AccountBrowserActions({account,login}){
@@ -74,6 +82,23 @@ export function AccountBrowserActions({account,login}){
   const pending=!!login.busy;
   const completing=account.status==='登录中'||login.opened.has(account.id);
   const managed=account.browserMode==='managed',browser=managed?'专用浏览器':'Chrome';
+  if(account.platform==='YouTube'){
+    const kind=account.pendingYoutubeBrowser||account.youtubeBrowser;
+    const waiting=!!account.pendingYoutubeBrowser||login.opened.has(account.id);
+    const alternate=kind==='edge'?'chrome':'edge';
+    return <div className="account-browser-actions youtube-login-actions">
+      <button className="button primary" disabled={pending} onClick={()=>waiting?login.complete(account):login.open(account)}>
+        {ownBusy?<LoaderCircle className="spin" size={16}/>:waiting?<Check size={16}/>:<ExternalLink size={16}/>}
+        {ownBusy==='complete'?'正在检测登录…':ownBusy==='open'?'正在打开浏览器…':waiting?'检测登录':account.youtubeBrowser?'重新登录 YouTube':'浏览器登录'}
+      </button>
+      <div className="youtube-login-options">
+        {waiting&&<button className="text-button" disabled={pending} onClick={()=>login.open(account)}>重开登录页</button>}
+        <button className="text-button" disabled={pending} onClick={()=>login.open(account,false,alternate)}>换用 {alternate==='edge'?'Edge':'Chrome'}</button>
+        {waiting&&<button className="text-button muted" disabled={pending} onClick={()=>login.cancelYoutube(account)}>取消</button>}
+      </div>
+      {login.errors[account.id]&&<p className="account-browser-error" role="alert">{login.errors[account.id]}</p>}
+    </div>;
+  }
   return <div className="account-browser-actions">
     <button className="button primary" disabled={pending} onClick={()=>completing?login.complete(account):login.open(account)}>{ownBusy?<LoaderCircle className="spin" size={16}/>:completing?<Check size={16}/>:<ExternalLink size={16}/>} {ownBusy==='complete'?'正在检测登录…':ownBusy==='open'?`正在打开${browser}…`:ownBusy==='embedded'?'正在打开内置窗口…':completing?'完成登录并检测':account.lastSync?(managed?'重新登录':'Chrome 重新登录'):(managed?'官方网页登录':'Chrome 官方登录')}</button>
     {completing&&<button className="text-button" disabled={pending} onClick={()=>login.open(account)}>重新显示 Chrome 登录页</button>}

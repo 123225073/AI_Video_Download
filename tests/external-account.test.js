@@ -46,6 +46,63 @@ function fixture(initial=[],options={}){
 const oldAccount=(platform='小红书',id='old')=>({id,platform,name:'原正常账号',status:'会话已保存',lastSync:100,lastVerified:200});
 const credentials=calls=>calls.filter(([kind])=>/cookie-|storage-|encrypt|decrypt|file-write|file-unlink/.test(kind));
 
+test('YouTube 本人登录只在用户点击检测后确认，不读取凭据或提前连接浏览器',async()=>{
+  const calls=[],profile={};
+  const youtubeLogin={
+    open:async(id,kind)=>{calls.push(['manual',id,kind]);return {kind:'edge',name:'Edge'};},
+    verify:async(id,kind)=>{calls.push(['verify',id,kind]);return youtubeLogin.ok;},
+    browser:(id,kind)=>{assert.equal(id,'yt');assert.equal(kind,'edge');return profile;}
+  };
+  const f=fixture([{id:'yt',platform:'YouTube',status:'未登录',lastSync:null}],{youtubeLogin});
+  const opened=await f.manager.openExternalLogin('yt','edge');
+  assert.equal(opened.manual,true);
+  assert.equal(f.account('yt').pendingYoutubeBrowser,'edge');
+  assert.equal((await f.manager.complete('yt',{automatic:true})).saved,false);
+  assert.deepEqual(calls,[['manual','yt','edge']]);
+  assert.throws(()=>f.manager.browserFor('YouTube','yt'),/先在账号管理/);
+  assert.equal((await f.manager.complete('yt')).saved,false);
+  assert.equal(f.account('yt').lastSync,null);
+  youtubeLogin.ok=true;
+  assert.equal((await f.manager.complete('yt')).verified,true);
+  const logged=f.account('yt');
+  assert.equal(logged.youtubeBrowser,'edge');assert.equal(logged.pendingYoutubeBrowser,undefined);
+  assert.equal(f.manager.browserFor('YouTube'),profile);assert.equal(f.manager.browserFor('抖音'),f.browser);
+  assert.equal(f.manager.matchesBrowser({externalTab:{owner:f.browser}},'YouTube','yt'),false);
+  assert.equal(f.manager.matchesBrowser({externalTab:{owner:profile}},'YouTube','yt'),true);
+  f.manager.markExpired('YouTube');f.manager.markVerified('YouTube','yt');
+  assert.deepEqual(f.account('yt'),logged,'独立下载的结果不能改变网页登录时间或状态');
+  f.browser.mode='legacy';f.browser.setMode=async mode=>{f.browser.mode=mode;return {mode};};
+  await f.manager.changeExternalBrowserMode('managed');assert.deepEqual(f.account('yt'),logged);
+  assert.equal(await f.manager.cookieFile('YouTube','yt'),null);
+  assert.equal(f.tabs.length,0);assert.deepEqual(credentials(f.calls),[]);
+  youtubeLogin.ok=false;
+  await f.manager.openExternalLogin('yt','edge');
+  assert.equal((await f.manager.complete('yt')).verified,false);
+  assert.equal(f.account('yt').lastVerified,null);
+  assert.equal(f.account('yt').lastSync,null);
+  await f.manager.logout('yt');assert.equal(f.account('yt').youtubeBrowser,undefined);
+  assert.equal(f.manager.browserFor('YouTube'),f.browser);
+});
+
+test('YouTube 取消登录后忽略延迟检测，重启仍可继续人工检测，保留旧会话',async()=>{
+  let resolve;
+  const youtubeLogin={open:async()=>({kind:'chrome',name:'Chrome'}),verify:()=>new Promise(done=>{resolve=done;})};
+  const f=fixture([oldAccount('YouTube','yt')],{youtubeLogin});
+  const original=f.account('yt');
+  await f.manager.login('yt');assert.equal(f.calls.some(([kind])=>kind==='embedded-window'),false);
+  const restored=fixture([f.account('yt')],{youtubeLogin});await restored.manager.restore();
+  assert.equal(restored.account('yt').pendingYoutubeBrowser,'chrome');
+  const verifying=f.manager.complete('yt');f.manager.cancelYoutubeLogin('yt');resolve(true);
+  await assert.rejects(verifying,/选择已变更/);
+  assert.deepEqual(f.account('yt'),original);assert.deepEqual(credentials(f.calls),[]);
+});
+
+test('升级会去掉旧 YouTube 调试窗口的等待提示，其他平台的状态不受影响',async()=>{
+  const f=fixture([{id:'yt',platform:'YouTube',pendingLoginBackend:'external-chrome',status:'登录中',lastSync:null},oldAccount('抖音','other')],{youtubeLogin:{}});
+  await f.manager.restore();assert.equal(f.account('yt').status,'未登录');assert.equal(f.account('yt').pendingLoginBackend,undefined);
+  assert.deepEqual(f.account('other'),oldAccount('抖音','other'));
+});
+
 test('旧内部账号恢复不自动迁移，已有B站和视频号元宝用途不切到Chrome',async()=>{
   const f=fixture([oldAccount('B站','bili'),oldAccount('视频号','wechat'),oldAccount('小红书','xhs')]);
   await f.manager.restore();
@@ -190,6 +247,7 @@ test('取消Chrome接口仅读取自己的专用背景标签，登录标签及�
   const f=fixture([{...oldAccount('B站','bili'),loginBackend:'external-chrome'}]);await f.manager.openExternalLogin('bili');const login=f.tabs[0];f.browser.holdApi=true;const controller=new AbortController();
   const pending=f.manager.fetch('bili','https://api.bilibili.com/x/web-interface/nav',{signal:controller.signal});
   while(!f.browser.releaseApi)await new Promise(resolve=>setImmediate(resolve));controller.abort();await assert.rejects(pending);assert.equal(login.closed,false);assert.equal(f.tabs[1].closed,true);f.browser.releaseApi();assert.deepEqual(credentials(f.calls),[]);
+  assert.deepEqual(f.calls.filter(([name])=>name==='chrome-open').map(([, , options])=>options.hidden),[undefined,true]);
 });
 
 test('未确认Chrome绑定拒绝官方API请求，原native fetch路径保持原样',async()=>{

@@ -132,10 +132,10 @@ export class ContentBrowser {
   }
   async openPage(url, record, signal, {reuse=false,early=false,autoRetry=true}={}) {
     signal.throwIfAborted();
-    const previous=reuse&&this.window&&!this.window.isDestroyed()&&this.accountId===record.accountId?this.window:null;
+    const previous=reuse&&this.window&&!this.window.isDestroyed()&&this.accountId===record.accountId&&this.accounts.matchesBrowser?.(this.window,record.platform,record.accountId)!==false?this.window:null;
     if(!previous)this.close();const generation=++this.openGeneration;this.items=new Map();this.recordId=record.id;this.sourceURL=url;this.complete=false;this.networkError=null;this.networkAction=null;this.autoRecoveryUsed=false;this.networkSignal=signal;this.scope=record;this.accountId=record.accountId;this.scrollSteps=0;
     const s=record.accountId?this.accounts.getSession(record.accountId):undefined;
-    const w=previous||(this.accounts.usesExternal?.(record.platform,record.accountId)?await externalBrowserWindow(this.accounts.externalBrowser,url,record.platform,{session:s,signal}):new BrowserWindow({show:!this.hidden,width:1100,height:800,autoHideMenuBar:true,title:'作品搜索 · 完成官方登录或验证后继续',webPreferences:{session:s,partition:s?undefined:`fengsha-content-${record.platform}`,sandbox:true,contextIsolation:true,nodeIntegration:false,backgroundThrottling:false,autoplayPolicy:'document-user-activation-required'}}));
+    const w=previous||(this.accounts.usesExternal?.(record.platform,record.accountId)?await externalBrowserWindow(this.accounts.browserFor?.(record.platform,record.accountId)??this.accounts.externalBrowser,url,record.platform,{session:s,signal}):new BrowserWindow({show:!this.hidden,width:1100,height:800,autoHideMenuBar:true,title:'作品搜索 · 完成官方登录或验证后继续',webPreferences:{session:s,partition:s?undefined:`fengsha-content-${record.platform}`,sandbox:true,contextIsolation:true,nodeIntegration:false,backgroundThrottling:false,autoplayPolicy:'document-user-activation-required'}}));
     if(signal.aborted||generation!==this.openGeneration){if(!previous&&!w.isDestroyed())w.destroy();signal.throwIfAborted();throw Error('已停止过期的官方页面准备');}this.window=w;
     w.setMenu(null);w.webContents.setAudioMuted(true);w.webContents.setWindowOpenHandler(({url:target})=>{if(record.platform==='YouTube'&&contentNavigation(target,url,record.platform).authentication)void w.loadURL(target,{userAgent:officialUserAgent}).catch(()=>{});return {action:'deny'};});
     const allowed=value=>contentNavigation(value,url,record.platform).allowed;let upgrade;

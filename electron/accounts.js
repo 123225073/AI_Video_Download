@@ -9,7 +9,24 @@ import {externalApiSpec,externalPageFetch,abortableApi} from './external-account
 
 const websites = { '视频号': 'https://yuanbao.tencent.com/', '抖音': 'https://www.douyin.com/', '小红书': 'https://www.xiaohongshu.com/', 'B站': 'https://www.bilibili.com/', 'YouTube': 'https://www.youtube.com/' };
 export class AccountManager {
-  constructor(store, directory, changed,options={}) { this.store = store; this.directory = directory; this.changed = changed; this.windows = new Map(); this.sessions = new Map(); this.timers = new Map(); this.writes = new Map();this.externalBrowser=options.externalBrowser;this.preferExternalBrowsing=options.preferExternalBrowsing===true;this.externalTabs=new Map();this.externalOpening=new Map(); }
+  constructor(store, directory, changed,options={}) { this.store = store; this.directory = directory; this.changed = changed; this.windows = new Map(); this.sessions = new Map(); this.timers = new Map(); this.writes = new Map();this.externalBrowser=options.externalBrowser;this.youtubeLogin=options.youtubeLogin;this.preferExternalBrowsing=options.preferExternalBrowsing===true;this.externalTabs=new Map();this.externalOpening=new Map(); }
+  browserFor(platform,id){
+    if(platform==='YouTube'&&this.youtubeLogin){
+      const a=id?this.account(id):this.active(platform);
+      if(a&&a.platform!==platform)throw Error('账号与平台不一致');
+      if(a?.pendingYoutubeBrowser)throw Error('请先在账号管理完成 YouTube 登录检测，或取消本次登录。');
+      if(a?.loginBackend==='external-chrome'&&a.youtubeBrowser){
+        if(!a.lastSync)throw Error('请先到账号管理重新确认 YouTube 网页登录。');
+        return this.youtubeLogin.browser(a.id,a.youtubeBrowser);
+      }
+    }
+    return this.externalBrowser;
+  }
+  matchesBrowser(window,platform,id){
+    if(platform!=='YouTube'||!this.youtubeLogin||!window?.externalTab)return true;
+    try{return window.externalTab.owner===this.browserFor(platform,id);}
+    catch{return false;}
+  }
   usesExternal(platform,id){const a=id?this.store.get('account',id):this.active(platform);return !!this.externalBrowser&&platform!=='视频号'&&(this.preferExternalBrowsing||!a||a.loginBackend==='external-chrome'||a.pendingLoginBackend==='external-chrome'&&!a.lastSync);}
   async externalStatus(){return this.externalBrowser?this.externalBrowser.status():{available:false,message:'本机 Chrome 连接尚未配置。'};}
   async changeExternalBrowserMode(mode){
@@ -17,6 +34,7 @@ export class AccountManager {
     const previousMode=this.externalBrowser.mode||'legacy';if(mode===previousMode)return this.externalStatus();
     const status=await this.externalBrowser.setMode(mode);this.externalTabs.clear();
     for(const a of this.store.list('account')){
+      if(a.platform==='YouTube'&&a.youtubeBrowser)continue;
       if(a.loginBackend==='external-chrome'){
         const sessions={...a.externalBrowserSessions,[a.externalBrowserMode||previousMode]:{lastSync:a.lastSync||null,lastVerified:a.lastVerified||null,status:a.status}};
         const restored=sessions[mode];
@@ -25,13 +43,19 @@ export class AccountManager {
     }
     return status;
   }
-  async openExternalLogin(id){
+  async openExternalLogin(id,kind){
     if(this.externalOpening.has(id))return this.externalOpening.get(id);
-    const opening=this.openExternalLoginPage(id);this.externalOpening.set(id,opening);
+    const opening=this.openExternalLoginPage(id,kind);this.externalOpening.set(id,opening);
     try{return await opening;}finally{if(this.externalOpening.get(id)===opening)this.externalOpening.delete(id);}
   }
-  async openExternalLoginPage(id){
+  async openExternalLoginPage(id,kind){
     const a=this.account(id);if(!this.externalBrowser)throw Error('本机 Chrome 连接尚未配置');
+    if(a.platform==='YouTube'&&this.youtubeLogin){
+      const launched=await this.youtubeLogin.open(id,kind??a.pendingYoutubeBrowser??a.youtubeBrowser);
+      const message='请在 '+launched.name+' 里点「登录」，看到 YouTube 头像后关闭该窗口，再回到软件点「检测登录」。';
+      this.save({...this.account(id),pendingYoutubeBrowser:launched.kind,youtubeAttempt:randomUUID()});
+      return {opened:true,manual:true,browser:launched.name,message};
+    }
     const mode=this.externalBrowser.mode||'legacy';
     let tab=this.externalTabs.get(id);
     if(!tab||tab.closed){tab=await this.externalBrowser.open(websites[a.platform],{platform:a.platform});this.externalTabs.set(id,tab);}
@@ -39,6 +63,31 @@ export class AccountManager {
     await tab.show();if((this.externalBrowser.mode||'legacy')!==mode||tab.closed||this.externalTabs.get(id)!==tab)throw Error('浏览器会话已变化，请重新打开登录页');
     this.save({...this.account(id),pendingLoginBackend:'external-chrome',pendingBrowserMode:mode,status:'登录中',message:`请在本工具打开的${label}标签中完成登录，返回软件后自动检测。多个账号备注共用当前浏览器登录身份，不能隔离。`});
     return {opened:true,browser:label,message:`已打开${label}官方页，请完成登录后返回软件自动检测。多个账号备注共用当前浏览器登录身份，不能隔离；不会拷贝浏览器凭据。`};
+  }
+  cancelYoutubeLogin(id){
+    const a=this.account(id);
+    if(a.platform!=='YouTube'||!a.pendingYoutubeBrowser)return;
+    this.save({...a,pendingYoutubeBrowser:undefined,youtubeAttempt:undefined});
+  }
+  async completeYoutube(a,automatic){
+    if(automatic)return {saved:false,verified:false};
+    const kind=a.pendingYoutubeBrowser||a.youtubeBrowser;
+    if(!kind)throw Error('请先在账号管理打开 YouTube 浏览器登录。');
+    const verified=await this.youtubeLogin.verify(a.id,kind);
+    const current=this.account(a.id);
+    if(current.youtubeAttempt!==a.youtubeAttempt||current.youtubeBrowser!==a.youtubeBrowser||current.pendingYoutubeBrowser!==a.pendingYoutubeBrowser)throw Error('登录选择已变更，请重新检测。');
+    if(!verified){
+      const message='尚未在 YouTube 首页看到登录头像。请打开登录窗口完成验证。若 Google 提示不安全，可换用另一浏览器。';
+      if(current.youtubeBrowser===kind&&current.loginBackend==='external-chrome'){
+        this.save({...current,status:'网页登录待确认',lastSync:null,lastVerified:null,message});
+      }
+      return {saved:false,verified:false,message};
+    }
+    const internalSession=current.loginBackend!=='external-chrome'&&current.lastSync?{lastSync:current.lastSync,lastVerified:current.lastVerified,status:'会话已保存',message:'原有内置下载会话保留'}:current.internalSession;
+    const message='已确认 '+(kind==='edge'?'Edge':'Chrome')+' 的 YouTube 网页登录，搜索和评论可复用。下载引擎单独验证。';
+    this.save({...current,loginBackend:'external-chrome',externalBrowserMode:'youtube',pendingLoginBackend:undefined,pendingBrowserMode:undefined,
+      youtubeBrowser:kind,pendingYoutubeBrowser:undefined,youtubeAttempt:undefined,internalSession,status:'网页登录已确认',lastSync:Date.now(),lastVerified:Date.now(),message});
+    return {saved:true,verified:true,message};
   }
   async completeExternal(id,{automatic=false}={}){
     const a=this.account(id);if(!this.externalBrowser)throw Error('本机 Chrome 连接尚未配置');let tab=this.externalTabs.get(id);
@@ -73,7 +122,7 @@ export class AccountManager {
     let tab;
     const close=()=>{if(tab&&!tab.closed)void tab.close().catch(()=>{});};
     try{
-      const opening=Promise.resolve(this.externalBrowser.open(spec.pageURL,{platform:a.platform,timeoutMs:10000})).then(created=>{tab=created;if(signal?.aborted){close();signal.throwIfAborted();}return created;});
+      const opening=Promise.resolve(this.externalBrowser.open(spec.pageURL,{platform:a.platform,timeoutMs:10000,hidden:true})).then(created=>{tab=created;if(signal?.aborted){close();signal.throwIfAborted();}return created;});
       await abortableApi(opening,signal,close);signal?.throwIfAborted();
       const current=this.account(id);if(current.loginBackend!=='external-chrome'||current.lastSync!==a.lastSync)throw Error('账号登录状态已变化，请重新读取');
       const value=await abortableApi(tab.evaluate(`(${externalPageFetch.toString()})(${JSON.stringify(spec)})`),signal,close);signal?.throwIfAborted();
@@ -125,7 +174,11 @@ export class AccountManager {
     this.writes.set(id, write); return write;
   }
   async restore() {
-    for (const a of this.list().filter(a => a.status === '登录中')) this.save({ ...a, status: a.lastSync ? '会话已保存' : '未登录' });
+    for (const a of this.store.list('account')) {
+      if (a.platform==='YouTube'&&this.youtubeLogin&&a.pendingLoginBackend==='external-chrome'&&!a.pendingYoutubeBrowser) {
+        this.save({...a,pendingLoginBackend:undefined,pendingBrowserMode:undefined,status:a.lastSync?'会话待检测':'未登录',message:'请重新打开独立浏览器完成 YouTube 登录。'});
+      } else if (a.status === '登录中') this.save({ ...a, status: a.lastSync ? '会话已保存' : '未登录' });
+    }
     for (const a of this.list().filter(a => (a.loginBackend==='external-chrome'?a.internalSession?.lastSync:a.lastSync))) {
       const file = this.backupFile(a.id); if (!fs.existsSync(file)) continue;
       try {
@@ -145,14 +198,15 @@ export class AccountManager {
   }
   async flushAll() { for (const timer of this.timers.values()) clearTimeout(timer); await Promise.all(this.list().filter(a => a.lastSync).map(a => this.persist(a.id).catch(() => {}))); }
   async importCookies(id, file) {
-    const a = this.account(id); if (fs.statSync(file).size > 1024 * 1024) throw new Error('Cookie 文件过大，请仅导出选定平台');
+    const a = this.account(id); if (a.pendingYoutubeBrowser) throw Error('请先完成或取消本次 YouTube 登录。'); if (fs.statSync(file).size > 1024 * 1024) throw new Error('Cookie 文件过大，请仅导出选定平台');
     const cookies = parseCookieFile(fs.readFileSync(file, 'utf8'), a.platform); const s = this.getSession(id);
     for (const c of cookies) await s.cookies.set(cookieDetails(c));
-    if(a.loginBackend==='external-chrome'||a.pendingLoginBackend==='external-chrome')this.save({...a,loginBackend:'embedded',pendingLoginBackend:undefined,lastSync:a.internalSession?.lastSync||null,lastVerified:a.internalSession?.lastVerified||null});
+    if(a.loginBackend==='external-chrome'||a.pendingLoginBackend==='external-chrome')this.save({...a,youtubeBrowser:undefined,loginBackend:'embedded',pendingLoginBackend:undefined,lastSync:a.internalSession?.lastSync||null,lastVerified:a.internalSession?.lastVerified||null});
     await this.complete(id); return { imported: cookies.length };
   }
   async login(id) {
     let a = this.account(id);
+    if(a.platform==='YouTube'&&this.youtubeLogin)return this.openExternalLogin(id);
     if(a.loginBackend==='external-chrome'||a.pendingLoginBackend==='external-chrome'){
       a={...a,loginBackend:'embedded',pendingLoginBackend:undefined,...(a.loginBackend==='external-chrome'?{lastSync:a.internalSession?.lastSync||null,lastVerified:a.internalSession?.lastVerified||null}:{})};this.save(a);
     }
@@ -171,6 +225,7 @@ export class AccountManager {
   }
   async complete(id,options={}) {
     const a = this.account(id);
+    if(a.platform==='YouTube'&&this.youtubeLogin&&(a.pendingYoutubeBrowser||a.loginBackend==='external-chrome'))return this.completeYoutube(a,options.automatic===true);
     if(a.loginBackend==='external-chrome'||a.pendingLoginBackend==='external-chrome')return this.completeExternal(id,{automatic:options?.automatic===true});
     if(options?.automatic===true)return {saved:false,verified:false};
     const s = this.getSession(id);
@@ -206,14 +261,16 @@ export class AccountManager {
     fs.writeFileSync(file, '# Netscape HTTP Cookie File\n' + lines.join('\n'), { mode: 0o600 });
     return file;
   }
-  markExpired(platform, id, message = '平台拒绝当前会话，请重新登录') { const a = id ? this.store.get('account', id) : this.active(platform); if (a) this.save({ ...a, status: '需要重新登录', message }); }
-  markVerified(platform, id, message = '仅代表最近一次解析成功，不保证所有内容均可访问') { const a = id ? this.store.get('account', id) : this.active(platform); if (a?.lastSync) this.save({ ...a, status: '最近解析成功', lastVerified: Date.now(), message }); }
+  // Download-engine responses do not verify or invalidate a YouTube browser login.
+  markExpired(platform, id, message = '平台拒绝当前会话，请重新登录') { const a = id ? this.store.get('account', id) : this.active(platform); if (a && !(platform==='YouTube'&&(a.loginBackend==='external-chrome'||a.pendingYoutubeBrowser))) this.save({ ...a, status: '需要重新登录', message }); }
+  markVerified(platform, id, message = '仅代表最近一次解析成功，不保证所有内容均可访问') { const a = id ? this.store.get('account', id) : this.active(platform); if (a?.lastSync && !(platform==='YouTube'&&(a.loginBackend==='external-chrome'||a.pendingYoutubeBrowser))) this.save({ ...a, status: '最近解析成功', lastVerified: Date.now(), message }); }
   async logout(id) {
+    this.cancelYoutubeLogin(id);
     const a = this.account(id);
     const tab=this.externalTabs.get(id);if(tab&&!tab.closed)await tab.close();this.externalTabs.delete(id);
     if(a.loginBackend==='external-chrome'||a.pendingLoginBackend==='external-chrome'){
       const internal=a.loginBackend==='external-chrome'?a.internalSession:a;
-      this.save({...a,loginBackend:internal?.lastSync?'embedded':undefined,pendingLoginBackend:undefined,status:internal?.lastSync?'会话已保存':'未登录',lastSync:internal?.lastSync||null,lastVerified:internal?.lastVerified||null,message:'已解除本工具的 Chrome 账号绑定；浏览器中的登录保留。'+(internal?.lastSync?'原有内置下载会话保留。':'')});return;
+      this.save({...a,youtubeBrowser:undefined,loginBackend:internal?.lastSync?'embedded':undefined,pendingLoginBackend:undefined,status:internal?.lastSync?'会话已保存':'未登录',lastSync:internal?.lastSync||null,lastVerified:internal?.lastVerified||null,message:'已解除本工具的浏览器账号绑定，浏览器中的登录保留。'+(internal?.lastSync?'原有内置下载会话保留。':'')});return;
     }
     const w = this.windows.get(id); if (w && !w.isDestroyed()) w.close();
     this.save({ ...a, status: '未登录', lastSync: null, lastVerified: null, message: '本机保存的会话已退出' });

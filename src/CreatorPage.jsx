@@ -27,7 +27,8 @@ export default function CreatorPage({ onVideo,onTranscribe,state, record, setRec
   }
   useEffect(() => setActionError(null), [source, record?.id]);
   const wechatSource = /https?:\/\/(?:channels\.)?weixin\.qq\.com(?:\/|\s|$)/i.test(source || '');
-  const creator = record?.creator, duplicate = item => state.media.some(m => m.id === item.key && m.exists);
+  const mediaKeys = new Set(state.media.filter(m => m.exists).map(m => m.id));
+  const creator = record?.creator, duplicate = item => mediaKeys.has(item.key);
   const hasCreatorId = creator?.id != null && String(creator.id).trim().length > 0;
   const creatorConfirmed = hasCreatorId && creator?.identityStatus !== 'pending';
   const canRead = creatorConfirmed && creator?.supported;
@@ -65,8 +66,11 @@ export default function CreatorPage({ onVideo,onTranscribe,state, record, setRec
   return <>
     {clearDialog && <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-label="清除所有博主历史"><div className="modal-head"><h2>清除所有博主历史？</h2></div><p>清除本机保存的全部博主链接、作者信息、作品清单和读取位置。清除后需要重新识别和读取。</p><p>已下载视频、下载任务、平台账号、文案和转写结果都会保留。</p>{clearError && <p role="alert">{clearError}</p>}<div className="modal-actions"><button className="button" autoFocus disabled={clearing} onClick={() => setClearDialog(false)}>取消</button><button className="button danger" disabled={clearDisabled} onClick={clearHistory}>{clearing ? '正在清除…' : '清除全部博主历史'}</button></div></section></div>}
     {waitingWeChat && <CollectorConnectionPrompt connection={state.collectorConnection} perform={perform} onStop={stop} stopping={stopping} error={actionError}/>}
-    <div className="workflow-strip"><span><b>1</b>识别博主</span><span><b>2</b>读取作品</span><span><b>3</b>勾选下载</span></div>
     <header className="page-heading"><div><h1>博主批量下载</h1><p>确认博主和读取范围，勾选作品后加入下载队列</p></div><div className="ai-actions"><button className="button" disabled={clearDisabled} onClick={() => { setClearError(null); setClearDialog(true); }}>清除博主历史</button><button className="button" onClick={back}><ArrowLeft size={17}/>返回链接输入</button></div></header>
+    <div className="workflow-strip" aria-label="批量下载步骤">
+      {['识别博主','读取作品','勾选下载'].map((label, index) =>
+        <span key={label} aria-current={index === (!creator ? 0 : items.length ? 2 : 1) ? 'step' : undefined}><b>{index+1}</b>{label}</span>)}
+    </div>
     <section className="panel creator-source"><label>博主主页或原视频链接<input aria-label="博主链接" value={source || ''} onChange={e=>setSource(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&source?.trim()&&!busy&&!identifying){e.preventDefault();identify();}}} placeholder="粘贴博主主页或任意一条作品链接，按回车快速识别" disabled={busy || identifying}/></label><button className="button primary" disabled={!source?.trim() || busy || identifying} onClick={()=>identify()}><Search size={17}/>{creator?'识别新博主':'识别博主'}</button></section>
     {loginIssue && <div className="creator-notice"><CircleHelp size={18}/><span>{loginIssue.message}</span><button className="button" disabled={busy || identifying} onClick={() => ensureCreatorLogin('B站')}>登录后读取</button></div>}
     {state.collectorConnection && ['preparing','trusting','waiting','restoring'].includes(state.collectorConnection.phase) && <div className="creator-notice"><LoaderCircle className="spin" size={17}/>{state.collectorConnection.label}</div>}

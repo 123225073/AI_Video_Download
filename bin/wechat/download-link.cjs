@@ -7,6 +7,7 @@ const { promisify } = require('node:util')
 const run = promisify(execFile)
 const abort = new AbortController()
 let temporary
+let ownsTemporary = false
 let started = false
 const send = (value) => {
   if (process.connected) {
@@ -27,15 +28,28 @@ const validUrl = (value) => {
   return url.href
 }
 const finish = async (value) => {
-  if (temporary) {
+  if (ownsTemporary) {
     await fs.unlink(temporary).catch(() => undefined)
   }
   send(value)
-  process.disconnect()
+  if (process.connected) process.disconnect()
+}
+const verify = async (ffmpeg, file, signal) => {
+  try {
+    await run(ffmpeg, ['-v', 'error', '-xerror', '-i', file, '-f', 'null', '-'], {
+      windowsHide: true,
+      timeout: 10 * 60_000,
+      signal
+    })
+  } catch (error) {
+    if (Number.isInteger(error.code)) throw new Error('WECHAT_INVALID_MEDIA')
+    throw error
+  }
 }
 process.on('message', async (input) => {
   if (input.cancel) {
     abort.abort()
+    if (!started && process.connected) process.disconnect()
     return
   }
   if (started) {
@@ -56,15 +70,7 @@ process.on('message', async (input) => {
       throw error
     })
     if (existing) {
-      await run(
-        input.ffmpeg,
-        ['-v', 'error', '-xerror', '-i', input.destination, '-f', 'null', '-'],
-        {
-          windowsHide: true,
-          timeout: 10 * 60_000,
-          signal
-        }
-      )
+      await verify(input.ffmpeg, input.destination, signal)
       signal.throwIfAborted()
       await finish({ completed: true, size: existing.size })
       return
@@ -90,6 +96,7 @@ process.on('message', async (input) => {
     let total = 0
     let lastUpdate = 0
     const file = await fs.open(temporary, 'wx')
+    ownsTemporary = true
     try {
       for await (const chunk of response.body) {
         signal.throwIfAborted()
@@ -137,11 +144,7 @@ process.on('message', async (input) => {
       }
     }
     send({ progress: { total, expected: total, processing: true } })
-    await run(input.ffmpeg, ['-v', 'error', '-xerror', '-i', temporary, '-f', 'null', '-'], {
-      windowsHide: true,
-      timeout: 10 * 60_000,
-      signal
-    })
+    await verify(input.ffmpeg, temporary, signal)
     signal.throwIfAborted()
     await fs.copyFile(temporary, input.destination, fs.constants.COPYFILE_EXCL)
     await finish({ completed: true, size: total })
