@@ -25,7 +25,7 @@ Electron（MIT）、React（MIT）、lucide（ISC）、SQL.js（MIT）、Zod（M
 
 随安装包提供 Python 3.12.10（PSF，许可证在 bin/asr/runtime/LICENSE.txt）、Faster-Whisper 1.2.1（MIT）、CTranslate2（MIT）、PyAV 15.1.0（BSD，附 FFmpeg 许可）、ONNX Runtime（MIT）等运行库。各 wheel 许可证保留在 bin/asr/runtime/Lib/site-packages 的 dist-info 目录；使用 base / small 模型，来源 https://huggingface.co/Systran/faster-whisper-base 与 https://huggingface.co/Systran/faster-whisper-small （Whisper MIT）。运行时仅使用本机 CPU，不要求另行配置 GPU。
 
-视频号作者列表 API 客户端依据 https://github.com/ltaoo/wx_channels_download 的原视频详情、作者发布列表、分享链接与在线状态接口编写。0.3.1 在 bin/collector 内置其官方 v260907 独立进程，下载来源 https://github.com/ltaoo/wx_channels_download/releases/tag/v260907 ，可执行文件 SHA256 为 26a99c72dc1873982671426af2b60a20ceef9f7bb31e47fb7db42f94de45a818。完整 MIT + Commons Clause 许可在 bin/collector/LICENSE；涉及销售或商业分发须另行核对并取得所需授权。本工具自己实现按任务连接与 Windows 恢复守护；0.3.4 起用户本机版本按任务自动临时切换证书与代理。证书和组件用户数据在本机首次准备时生成，不随安装包提供其他软件的证书、私钥或账号资料。
+视频号作者列表 API 客户端依据 https://github.com/ltaoo/wx_channels_download 的原视频详情、作者发布列表、分享链接与在线状态接口编写。在 bin/collector 内置其官方 v261123 独立进程，下载来源 https://github.com/ltaoo/wx_channels_download/releases/tag/v261123 ，可执行文件 SHA256 为 5e0a943793f44b22dab938b0a0b49a7ce6c20a5a6119389c93f1495dda082d79。完整 MIT + Commons Clause 许可在 bin/collector/LICENSE；涉及销售或商业分发须另行核对并取得所需授权。本工具自己实现按任务连接与 Windows 恢复守护；0.3.4 起用户本机版本按任务自动临时切换证书与代理。证书和组件用户数据在本机首次准备时生成，不随安装包提供其他软件的证书、私钥或账号资料。
 
 ## 本项目许可与仓库范围
 
@@ -36,3 +36,40 @@ package.json 当前声明 UNLICENSED，仓库上传不表示本项目已采用�
 ## Clash 共存配置解析
 
 YAML 2.9.1（ISC），来源 https://github.com/eemeli/yaml ，完整许可证随应用依赖保留；独立恢复辅助程序同时保留其许可证文件 bin/collector/LICENSE-yaml。仅通过 Mihomo 官方本机控制 API 临时分流，不分发 Clash 或 Mihomo 程序。
+
+## Marked
+
+Copyright (c) 2018+, MarkedJS (https://github.com/markedjs/)
+Copyright (c) 2011-2018, Christopher Jeffrey (https://github.com/chjj/)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+## Markdown
+
+Copyright © 2004, John Gruber
+http://daringfireball.net/
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+* Neither the name “Markdown” nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+This software is provided by the copyright holders and contributors “as is” and any express or implied warranties, including, but not limited to, the implied warranties of merchantability and fitness for a particular purpose are disclaimed. In no event shall the copyright owner or contributors be liable for any direct, indirect, incidental, special, exemplary, or consequential damages (including, but not limited to, procurement of substitute goods or services; loss of use, data, or profits; or business interruption) however caused and on any theory of liability, whether in contract, strict liability, or tort (including negligence or otherwise) arising in any way out of the use of this software, even if advised of the possibility of such damage.

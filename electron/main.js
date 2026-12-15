@@ -25,6 +25,7 @@ import {prepareLiteAppSdkCache} from './wechat-liteapp-cache.js';
 import { CollectorConnection } from './collector-connection.js';
 import { desktopDispatcher } from './desktop-cli.js';
 import { createAgentHandler, startAgentServer } from './agent.js';
+import { sameVideoSession, usesVideoLogin, videoSession } from './agent-session.js';
 import { Bilibili } from './bilibili.js';
 import { bilibiliRequest } from './bilibili-request.js';
 import { UserSearch } from './user-search.js';
@@ -327,32 +328,36 @@ else {
   handle('creator-refresh', id => { searchNotBusy(); return creators.refresh(id); });
   handle('creator-recover', id => creators.recover(id));
   let parseController;
-  const parseLinks = async (text, limit = 30, quiet = false, desktop = false) => {
+  const parseLinks = async (text, limit = 30, quiet = true, desktop = false, deadline, pinned) => {
     if (parseProgress || creators.progress() || userSearch.active || contentSearch.active || contentStudio.active || contentStudio.remixController || comments.active || contacts.active) throw new Error('正在搜索、识别或读取博主，请等待当前操作结束');
     const urls = linksFromText(text); if (!urls.length) throw new Error('未找到链接，请粘贴平台分享链接'); if (urls.length > 30) throw new Error('一次最多识别 30 个链接');
     limit = Math.max(1, Math.min(300, Number(limit) || 30)); const results = [];
     const controller = new AbortController();
     const { signal } = controller;
     if (desktop) parseController = controller;
+    const timeout = !desktop && deadline ? setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now())) : null;
     try {
       for (const [index, url] of urls.entries()) {
         if (signal.aborted) break;
         const platform = platformOf(url) || '未知平台';
+        const binding = pinned ?? (!desktop && platform !== '未知平台' ? videoSession(accounts, platform, url) : undefined);
         parseProgress = { index: index + 1, total: urls.length, platform };
         changed();
         try {
-          const group = await engine.parse(url, { limit, quiet, signal });
+          const group = await engine.parse(url, { limit, quiet, signal, agentSession: binding });
+          if (!sameVideoSession(accounts, binding)) throw Error('AGENT_ACCOUNT_CHANGED');
           if (!signal.aborted) results.push(group);
         } catch (e) {
           if (signal.aborted) break;
           const error = classifyError(e.message);
-          if (error.category === 'auth') accounts.markExpired(platform);
+          if (error.category === 'auth' && usesVideoLogin(binding) && sameVideoSession(accounts, binding)) accounts.markExpired(platform, binding?.id, undefined, binding);
           results.push({ url, platform, error: error.category === 'unknown' ? safeLog(e.message) : error.message, category: error.category, items: [] });
         }
       }
       // Keep the CLI array contract. Never enqueue a partially cancelled batch.
       return signal.aborted ? { stopped: true, results } : results;
     } finally {
+      clearTimeout(timeout);
       parseController = null;
       parseProgress = null;
       changed();
@@ -445,7 +450,23 @@ else {
   handle('source',async url=>{if(!platformOf(url))throw Error('无效平台链接');await shell.openExternal(url);});
   handle('window', action => { if (action === 'minimize') win.minimize(); if (action === 'maximize') win.isMaximized() ? win.unmaximize() : win.maximize(); if (action === 'close') win.close(); });
   handle('clipboard', () => clipboard.readText());
-  handle('help', () => shell.openPath(app.isPackaged ? path.join(process.resourcesPath, '使用说明.md') : path.join(root, 'docs', '使用说明.md')));
+  const manualFolder = app.isPackaged ? process.resourcesPath : path.join(root, 'docs');
+  const manualText = async () => {
+    const text = await fs.promises.readFile(path.join(manualFolder, '使用说明.md'), 'utf8');
+    if (!text.trimStart().startsWith('# 风沙')) throw Error('使用说明内容不可读，请检查安装文件');
+    return text;
+  };
+  handle('help', async () => ({
+    text: await manualText(),
+    images: pathToFileURL(path.join(manualFolder, 'images') + path.sep).href
+  }));
+  handle('help-link', async href => {
+    const url = new URL(href);
+    if (url.protocol !== 'https:' || url.username || url.password || !(await manualText()).includes('](' + href + ')')) {
+      throw Error('只支持打开使用说明中列出的 HTTPS 链接');
+    }
+    await shell.openExternal(url.href);
+  });
   const workInProgress = () => Boolean(queue.active.size || transcriptions.active || articles?.active || voice.active ||
     creators.progress() || parseProgress || userSearch.active || contentSearch.active || contentSearch.actionPending || comments.active || contacts.active ||
     contentStudio.active || contentStudio.remixController || videoWorkflow.jobs.size || videoWorkflow.mediaJobs.size || videoWorkflow.articleJobs.size);

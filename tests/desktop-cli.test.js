@@ -7,6 +7,14 @@ import {operations,operationArgs} from '../cli/operations.mjs';
 import {parseArgs} from '../cli/options.mjs';
 import {archiveResult,assertArticleRecord,exportArticle} from '../electron/cli-articles.js';
 import {articleURL} from '../electron/article-data.js';
+import {decodeTranscript} from '../electron/transcription.js';
+
+test('导入文稿拒绝受保护文件头、二进制和错误编码，不把内容带入报错', () => {
+  assert.equal(decodeTranscript(Buffer.from('\ufeff中文测试')),'中文测试');
+  for(const bytes of [Buffer.from('%TSD-Header-fixture'),Buffer.from('\ufeff%TSD-Header-fixture'),Buffer.from('fixture\0'),Buffer.from([0xff])]) {
+    assert.throws(()=>decodeTranscript(bytes),e=>e.message.includes('UTF-8')&&!e.message.includes('fixture'));
+  }
+});
 
 test('Agent catalog checks named arguments before opening the desktop service', () => {
   assert.deepEqual(operationArgs('articles-collect',{recordId:'r',ids:['a']}),['r',['a']]);

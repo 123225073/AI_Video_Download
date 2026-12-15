@@ -24,7 +24,7 @@ contextBridge.exposeInMainWorld('fengsha', {
   login: invoke('login'), externalBrowserStatus:invoke('external-browser-status'),openExternalLogin:invoke('external-login'),completeAccount:invoke('complete-account'), accounts: invoke('accounts'), addAccount: invoke('account-add'), importAccount: invoke('account-import'), accountAction: invoke('account-action'), environment: invoke('environment'),
   openFile: invoke('open-file'), locateFile: invoke('locate-file'), relocate: invoke('relocate'),
   updateTags: invoke('tags'), openSource: invoke('source'), windowAction: invoke('window'),
-  clipboard: invoke('clipboard'), openHelp: invoke('help'),
+  clipboard: invoke('clipboard'), openHelp: invoke('help'), helpLink: invoke('help-link'),
   aiSave: invoke('ai-save'), aiModels: invoke('ai-models'), aiTest: invoke('ai-test'),
   transcriptionFolder: invoke('transcription-folder'), transcriptionChoose: invoke('transcription-choose'), transcriptionStart: invoke('transcription-start'), transcriptionGet: invoke('transcription-get'), transcriptionAction: invoke('transcription-action'), transcriptionArchive: invoke('transcription-archive'), transcriptionUnarchive: invoke('transcription-unarchive'), transcriptionExport: invoke('transcription-export'),
   collectorSave: invoke('collector-save'), collectorTest: invoke('collector-test'), openGuide: invoke('guide'),

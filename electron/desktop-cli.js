@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {operations, operationArgs} from '../cli/operations.mjs';
 import {articleView, archiveResult, assertArticleRecord, exportArticle} from './cli-articles.js';
 
 // Keep private transport metadata out of Agent responses as well as error logs.
 function publicResult(value) {
   return JSON.parse(JSON.stringify(value ?? null, (key, v) => {
-    if (/^(?:cookie[s]?|cookieFile|headers|authorization|token|accessToken|apiKey|decodeKey|socketURL|webSocketDebuggerUrl|signedUrl|playUrl|downloadUrl|sessionKey|clientPending|overflow|pendingComments|internalSession|all|mediaUrl|mediaURL|playbackUrl|objectNonceId|signedMediaUrl)$/i.test(key)) return undefined;
+    if (/^(?:cookie[s]?|cookieFile|headers|authorization|token|accessToken|apiKey|decodeKey|socketURL|webSocketDebuggerUrl|signedUrl|playUrl|downloadUrl|sessionKey|clientPending|overflow|pendingComments|internalSession|agentSession|all|mediaUrl|mediaURL|playbackUrl|objectNonceId|signedMediaUrl)$/i.test(key)) return undefined;
     if (typeof v === 'string' && /^https?:\/\//i.test(v)) {
       try {
         const url = new URL(v);
@@ -69,7 +69,16 @@ export function desktopDispatcher({handlers, articleCenter, transcriptions, cont
       const ext = format.split('-').at(-1);
       if (path.extname(output).toLowerCase() !== '.'+ext) throw Error('输出文件扩展名应为 .'+ext);
       fs.writeFileSync(output,text,{flag:'wx',encoding:'utf8'});
-      return {file:output};
+      // Verify in the application that wrote the file. A separate automation
+      // process may have different read permissions on managed Windows PCs.
+      try {
+        const bytes = fs.readFileSync(output);
+        if (!bytes.equals(Buffer.from(text,'utf8'))) throw Error('导出后文件内容已改变，请核查输出目录');
+        return {file:output, verified:true, size:bytes.length, sha256:createHash('sha256').update(bytes).digest('hex')};
+      } catch (error) {
+        if (!['EPERM','EACCES','EBUSY'].includes(error.code)) throw error;
+        return {file:output,verified:false,partial:true,message:'文件已写入，但无法回读验证，请检查本机目录权限，不要重复导出'};
+      }
     },
     'settings-get': () => store.settings(),
     'settings-save': value => handlers.get('settings')({...store.settings(),...value}),

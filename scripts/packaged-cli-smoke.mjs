@@ -33,14 +33,25 @@ try {
   const file = downloaded.data.files[0].filePath; assert.ok(fs.existsSync(file)); result.realDownload = true;
   assert.ok((await cli(['probe', '--file', file])).data.duration > 0); result.probe = true;
   await cli(['service', 'stop']); await new Promise(r => setTimeout(r, 1500));
-  app = await electron.launch({ executablePath: executable, args: ['--agent-data-dir', profile], env, timeout: 45000 });
-  const page = await app.firstWindow(); await page.getByRole('heading', { name: '链接下载', exact: true }).waitFor();
+  app = await electron.launch({ executablePath: executable, args: ['--agent-data-dir', profile, '--agent-background'], env, timeout: 45000 });
+  const page = await app.firstWindow();
+  await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].webContents.setBackgroundThrottling(false));
+  await page.getByRole('heading', { name: '链接下载', exact: true }).waitFor();
   const snapshot = (await page.evaluate(() => window.fengsha.snapshot())).value;
   assert.equal(snapshot.version, version); assert.equal(snapshot.media.length, 1); assert.equal(snapshot.tasks[0].status, 'completed'); result.guiDataRetained = true;
-  const service = await cli(['service']); assert.equal(service.data.background, false); result.reusesGUI = true;
+  const service = await cli(['service']); assert.equal(service.data.background, true); assert.equal(service.data.pid,await app.evaluate(()=>process.pid));result.reusesGUI = true;
   const help = fs.readFileSync(path.join(program, 'resources/使用说明.md'), 'utf8');
   for (const match of help.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g)) assert.ok(fs.existsSync(path.join(program, 'resources', match[1])), match[1]);
-  assert.ok(fs.existsSync(path.join(program, 'resources/CLI使用说明.md'))); result.illustratedHelp = true;
-  await page.screenshot({ path: path.join(output, 'packaged-window.png') }); result.ok = true;
+  assert.match(help, /^## CLI 与 Agent\s*$/m);
+  assert.ok(!fs.existsSync(path.join(program,'resources/CLI使用说明.md')));
+  assert.equal((await cli(['help'])).data.manual,path.join(program,'resources/使用说明.md'));
+  result.illustratedHelp = true;
+  const capture = await app.evaluate(async ({BrowserWindow})=>{
+    const frame=await BrowserWindow.getAllWindows()[0].webContents.capturePage(undefined,{stayHidden:true});
+    return frame.toPNG().toString('base64');
+  });
+  assert.ok(capture.length>1024);
+  fs.writeFileSync(path.join(output,'packaged-window.png'),Buffer.from(capture,'base64'));
+  result.ok = true;
 } catch (e) { result.error = String(e.stack || e); process.exitCode = 1; }
 finally { if (app) await app.close(); else await cli(['service', 'stop']).catch(() => {}); server.close(); fs.writeFileSync(path.join(output, 'result.json'), JSON.stringify(result, null, 2)); console.log(JSON.stringify(result, null, 2)); }

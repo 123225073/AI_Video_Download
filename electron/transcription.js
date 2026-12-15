@@ -15,6 +15,22 @@ import { simplifiedRecognition, validateCorrection, correctionVerification, corr
 const mediaExtensions = ['mp3', 'mp4', 'm4a', 'wav', 'webm', 'mkv', 'mov', 'ogg', 'flac', 'aac'];
 const activeStates = ['preparing', 'subtitles', 'transcribing', 'correcting', 'summarizing', 'translating'];
 function check(signal) { if (signal?.aborted) throw new Error('已停止处理'); }
+export function decodeTranscript(bytes) {
+  try {
+    const text = new TextDecoder('utf-8', { fatal:true }).decode(bytes);
+    if (text.startsWith('%TSD-Header') || text.includes('\0')) throw Error();
+    return text;
+  } catch {
+    throw Error('无法读取有效 UTF-8 文稿，文件可能受保护或编码不兼容。请核对读取权限和原文件。');
+  }
+}
+function readTranscriptFile(file) {
+  try { return decodeTranscript(fs.readFileSync(file)); }
+  catch (error) {
+    if (['EACCES','EPERM'].includes(error.code)) throw Error('文稿读取权限不足，请核对文件权限。');
+    throw error;
+  }
+}
 export function transcriptionUrl(value, testing = false) {
   let u; try { u = new URL(value); } catch { throw new Error('请粘贴一个视频或播客 HTTPS 链接'); }
   if (u.username || u.password || (!testing && (u.protocol !== 'https:' || /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[)/.test(u.hostname))) || (testing && !['http:', 'https:'].includes(u.protocol))) throw new Error('请使用公开的视频或播客 HTTPS 链接，不要在地址中包含账号密码');
@@ -123,7 +139,7 @@ export class Transcriptions {
     if (t.source.kind === 'text') return { text: t.source.text, segments: [], language: 'auto', method: '文本导入' };
     let file = t.source.file || (t.sourceFile&&fs.existsSync(t.sourceFile)?t.sourceFile:null);
     const ext = t.source.ext || path.extname(file || '').slice(1).toLowerCase();
-    if (['txt', 'md', 'srt', 'vtt'].includes(ext)) { const text = fs.readFileSync(file, 'utf8'); return { ...(['srt', 'vtt'].includes(ext) ? parseSubtitles(text) : { text: text.trim(), segments: [], language: 'auto' }), method: ['srt', 'vtt'].includes(ext) ? '字幕导入' : '文本导入' }; }
+    if (['txt', 'md', 'srt', 'vtt'].includes(ext)) { const text = readTranscriptFile(file); return { ...(['srt', 'vtt'].includes(ext) ? parseSubtitles(text) : { text: text.trim(), segments: [], language: 'auto' }), method: ['srt', 'vtt'].includes(ext) ? '字幕导入' : '文本导入' }; }
     if (t.source.kind === 'url'&&!file) {
       const platform = platformOf(t.source.url);
       update({ status: 'subtitles', message: '正在读取视频资料与原字幕', progress: 5 });
@@ -142,7 +158,7 @@ export class Transcriptions {
         if (language) {
           try {
             await command(path.join(this.engine.bin, 'yt-dlp.exe'), [...args, '--skip-download', '--no-playlist', '--write-subs', '--write-auto-subs', '--sub-langs', language, '--sub-format', 'vtt/srt', '-o', path.join(dir, 'source.%(ext)s'), '--', t.source.url], { signal, timeout: 120000 });
-            const sub = fs.readdirSync(dir).find(f => /\.(vtt|srt)$/.test(f)); const result = sub ? parseSubtitles(fs.readFileSync(path.join(dir, sub), 'utf8')) : null;
+            const sub = fs.readdirSync(dir).find(f => /\.(vtt|srt)$/.test(f)); const result = sub ? parseSubtitles(readTranscriptFile(path.join(dir, sub))) : null;
             if (result?.text) return { ...simplifiedRecognition({ ...result, language }), method: '源字幕', file: path.join(dir, sub) };
           } catch (error) { check(signal); }
         }

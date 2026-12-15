@@ -44,6 +44,8 @@ export function classifyError(message) {
   // Signed links and extractor IDs frequently contain 404/429 as a substring.
   // Match response codes only outside links and on a complete token.
   const text = String(message).replace(/https?:\/\/\S+/gi, '');
+  if (/AGENT_ACCOUNT_CHANGED/.test(text)) return { category: 'account-changed', message: '账号或登录状态发生变化，已停止使用该账号。请重新确认当前账号后提交链接。', retryable: false };
+  if (/AGENT_LOGIN_PENDING/.test(text)) return { category: 'login-pending', message: '请先在桌面端完成或取消正在进行的登录。', retryable: false };
   if (/WECHAT_CONNECT_REQUIRED/.test(text)) return { category: 'wechat-connect', message: '当前没有可用的视频号连接。手动连接会使用微信和已配置的临时网络设置。', retryable: false };
   if (/DOUYIN_NO_MEDIA/.test(text)) return { category: 'extractor', message: '抖音暂未返回视频，请核对原链接或在账号管理完成登录后重试', retryable: false };
   if (/DOUYIN_VERIFY_REQUIRED/.test(text)) return { category: 'verification', message: '请到账号管理打开抖音官方页，完成安全验证后重试', retryable: false };
@@ -52,7 +54,7 @@ export function classifyError(message) {
   if (/BILIBILI_RESPONSE/i.test(text)) return { category: 'extractor', message: 'B站返回了验证页面或无效资料，未推进读取位置。请检查官方页面访问状态，稍后继续读取。', retryable: false };
   if (/BILIBILI_RISK|\[Bilibili[^\]]*\].*(?:\(352\)|\(412\)|\(401\))|Request is (?:rejected|blocked) by server.*\((?:352|412|401)\)/i.test(text)) return { category: 'rate-limit', message: 'B站限制了作品列表请求，已保留当前清单和读取位置。请在账号管理登录或更新 B站会话，完成官方验证后等待至少一分钟，再继续读取；不要连续重复提交。', retryable: true };
   const rules = [
-    [/WECHAT_LOGIN|Sign in|Login required|Fresh cookies|cookies.*valid|HTTP Error 401/i, 'auth', '登录状态缺失或已过期，请配置登录后重新识别', false],
+    [/WECHAT_LOGIN|AGENT_LOGIN_REQUIRED|Sign in|Login required|Fresh cookies|cookies.*valid|HTTP Error 401/i, 'auth', '登录状态缺失或已过期，请配置登录后重新识别', false],
     [/DRM|paywall|members.only|Private video|paid content/i, 'restricted', '该内容受访问限制，不能通过此下载器获取', false],
     [/\b429\b|WECHAT_SERVICE_HTTP_429\b|Too Many Requests|rate.limit|HTTP Error 412\b/i, 'rate-limit', '平台请求受限，请稍后重试或更新登录状态', true],
     [/ENOSPC|No space left/i, 'disk', '保存磁盘空间不足，请释放空间或选择其他目录', false],

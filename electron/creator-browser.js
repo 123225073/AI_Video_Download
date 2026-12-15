@@ -8,7 +8,10 @@ import { douyinPageState } from './douyin-page.js';
 
 function shortLinkResponse(session, url, { signal }) {
   return new Promise((resolve, reject) => {
-    const request = net.request({ url, session, redirect: 'manual', useSessionCookies: true });
+    // Chrome owns its login. Resolve public redirects without credentials
+    // before loading the official page in the selected browser.
+    const auth = session ? { session, useSessionCookies: true } : { credentials: 'omit' };
+    const request = net.request({ url, redirect: 'manual', ...auth });
     let done = false;
     const finish = (error, response) => { if (done) return; done = true; signal.removeEventListener('abort', abort); request.abort(); error ? reject(error) : resolve(response); };
     const abort = () => finish(new Error('CANCELLED'));
@@ -75,12 +78,18 @@ export class CreatorBrowser {
     });
     void debuggerApi.sendCommand('Network.enable', { maxResourceBufferSize: 4 * 1024 * 1024, maxTotalBufferSize: 8 * 1024 * 1024 }).catch(() => {});
   }
-  async open(source, platform, accountId, signal, visible = true) {
+  async open(source, platform, accountId, signal, visible = true, useSavedSession = false) {
     signal.throwIfAborted();
-    if (this.window && !this.window.isDestroyed() && this.creatorUrl === source && this.accountId === accountId && this.window.webContents.getURL() === this.targetUrl && this.accounts.matchesBrowser?.(this.window,platform,accountId)!==false) { if (visible) this.window.show(); return this.window; }
+    const external = !useSavedSession && Boolean(this.accounts.usesExternal?.(platform, accountId));
+    if (this.window && !this.window.isDestroyed() && Boolean(this.window.externalTab) === external &&
+        this.creatorUrl === source && this.accountId === accountId && this.window.webContents.getURL() === this.targetUrl &&
+        this.accounts.matchesBrowser?.(this.window, platform, accountId) !== false) {
+      if (visible) this.window.show();
+      return this.window;
+    }
     this.close();
-    const session = accountId ? this.accounts.getSession(accountId) : undefined;
-    this.window = this.accounts.usesExternal?.(platform,accountId)?await externalBrowserWindow(this.accounts.browserFor?.(platform,accountId)??this.accounts.externalBrowser,source,platform,{session,signal,visible}):new BrowserWindow({ show: visible, width: 1100, height: 850, autoHideMenuBar: true, title: '博主作品 · 在官方页面完成登录或验证后返回风沙继续读取', webPreferences: { session, partition: session ? undefined : `fengsha-creator-guest-${platform}`, sandbox: true, nodeIntegration: false, contextIsolation: true, autoplayPolicy: 'document-user-activation-required' } });
+    const session = !external && accountId ? this.accounts.getSession(accountId) : undefined;
+    this.window = external ? await externalBrowserWindow(this.accounts.browserFor?.(platform,accountId)??this.accounts.externalBrowser,source,platform,{signal,visible}):new BrowserWindow({ show: visible, width: 1100, height: 850, autoHideMenuBar: true, title: '博主作品 · 在官方页面完成登录或验证后返回风沙继续读取', webPreferences: { session, partition: session ? undefined : `fengsha-creator-guest-${platform}`, sandbox: true, nodeIntegration: false, contextIsolation: true, autoplayPolicy: 'document-user-activation-required' } });
     this.window.setMenu(null);
     this.window.webContents.setAudioMuted(true);
     const allowed = value => { try { const url = new URL(value); return platformOf(value) === platform && url.protocol === 'https:' && !url.username && !url.password && !url.port; } catch { return false; } };
@@ -91,8 +100,13 @@ export class CreatorBrowser {
     const abort = () => { if (!browser.isDestroyed()) browser.close(); };
     signal.addEventListener('abort', abort, { once: true });
     try {
-      if (platform === '抖音') this.capture(browser);
-      const target = platform === '抖音' ? await resolveDouyin(source, (url, options) => shortLinkResponse(browser.webContents.session, url, options), AbortSignal.any([signal, AbortSignal.timeout(25000)])) : source;
+      let target = source;
+      if (platform === '抖音') {
+        this.capture(browser);
+        const redirectSession = external ? undefined : browser.webContents.session;
+        target = await resolveDouyin(source, (url, options) => shortLinkResponse(redirectSession, url, options),
+          AbortSignal.any([signal, AbortSignal.timeout(25000)]));
+      }
       if (signal.aborted) throw new Error('CANCELLED');
       await browser.loadURL(target); if (signal.aborted) throw new Error('CANCELLED'); this.creatorUrl = source; this.targetUrl = target; this.accountId = accountId;
     } catch (error) {
@@ -165,8 +179,8 @@ export class CreatorBrowser {
     if (state?.kind === 'verification') throw new Error('DOUYIN_VERIFY_REQUIRED');
     if (state?.kind === 'service-error') throw new Error('network 抖音服务暂时不可用');
   }
-  async videoInfo(source, accountId, signal) {
-    await this.open(source, '抖音', accountId, signal, false);
+  async videoInfo(source, accountId, signal, useSavedSession = false) {
+    await this.open(source, '抖音', accountId, signal, false, useSavedSession);
     const url = douyinUrl(this.window.webContents.getURL());
     const id = new URL(url).pathname.match(/^\/video\/(\d+)$/)?.[1];
     if (!id) {

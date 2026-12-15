@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 
@@ -33,20 +34,39 @@ try {
   assert.equal(call('settings-save',{value:{retries:2}}).quality,settings.quality);
   assert.equal(call('settings-get').retries,2);
   const folder = call('transcription-folder',{action:'create',options:{name:'验收目录'}});
-  const input = path.join(directory,'中文 文稿.txt'), original = 'Agent 实际导出测试。';
-  fs.writeFileSync(input,original);
+  const input = path.join(directory,'中文 文稿.txt'), fixture = '文件导入验收。';
+  fs.writeFileSync(input,fixture);
   const chosen = call('transcription-choose',{file:input});
-  const record = call('transcription-start',{request:{inputId:chosen.id,folderId:folder.id}});
-  let t;
-  for (let i=0;i<40;i++) {
-    t = call('transcription-get',{id:record.id});
-    if (t.status === 'ready') break;
-    await delay(250);
+  async function importText(request) {
+    const record = call('transcription-start',{request:{...request,folderId:folder.id}});
+    for (let i=0;i<40;i++) {
+      const t = call('transcription-get',{id:record.id});
+      if (['ready','failed'].includes(t.status)) return t;
+      await delay(250);
+    }
+    assert.fail('导入超时');
   }
-  assert.equal(t.status,'ready');
+  const imported = await importText({inputId:chosen.id});
+  if (imported.status === 'failed') {
+    assert.match(imported.message,/读取权限|读取有效 UTF-8/);
+    assert.equal(imported.transcript,'');
+  } else assert.equal(imported.transcript,fixture);
+  const original='Agent 实际导出测试。';
+  const record=await importText({text:original});
+  assert.equal(record.status,'ready');assert.equal(record.transcript,original);
   const output = path.join(directory,'导出结果.txt');
-  call('transcription-export',{id:record.id,format:'txt',output});
-  assert.equal(fs.readFileSync(output,'utf8').trim(),original);
+  const receipt=call('transcription-export',{id:record.id,format:'txt',output});
+  assert.equal(receipt.verified,true);
+  assert.equal(receipt.size,Buffer.byteLength(original));
+  assert.equal(receipt.sha256,createHash('sha256').update(original).digest('hex'));
+  assert.equal(fs.statSync(output).isFile(),true);
+  let externalRead='verified';
+  try { assert.equal(fs.readFileSync(output,'utf8').trim(),original); }
+  catch (error) {
+    if (!['EPERM','EACCES'].includes(error.code)) throw error;
+    externalRead=error.code;
+  }
+  run(['call','transcription-export','--input','-'],{id:record.id,format:'txt',output},1);
   run(['call','transcription-archive','--input','-'],{id:record.id},2);
   assert.equal(call('transcription-archive',{id:record.id,draft:{title:'验收归档',tags:'CLI',notes:'保留备注'}}).status,'archived');
   assert.equal(call('transcription-get',{id:record.id}).notes,'保留备注');
@@ -60,7 +80,7 @@ try {
     assert.deepEqual(fs.readFileSync(existing.html),fs.readFileSync(article.html));
     assert.ok(run(['articles']).library.some(i=>i.id===article.id));
   }
-  console.log(JSON.stringify({version,operations:Object.keys(catalog).length,readOps,transcript:output,article},null,2));
+  console.log(JSON.stringify({version,operations:Object.keys(catalog).length,readOps,fileImport:imported.status,transcript:output,appRead:receipt.verified,externalRead,article},null,2));
 } finally {
   run(['service','stop']);
 }

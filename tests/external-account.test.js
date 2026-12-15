@@ -277,3 +277,15 @@ test('生产preferExternalBrowsing只改变网页路由，不迁移旧账号或�
   f.sessionFor('bili').cookies.values.push({domain:'.bilibili.com',path:'/',name:'SESSDATA',value:'synthetic-native-download',secure:true});const download=await f.manager.cookieFile('B站','bili');assert.match(f.files.get(download).toString(),/synthetic-native-download/);assert.equal(f.files.get(backup).toString(),'synthetic-original-backup');
   await f.manager.fetch('bili','https://api.bilibili.com/x/web-interface/nav');assert.equal(f.calls.at(-1)[0],'native-fetch','网页优先Chrome不能偷偷改变旧B站官方API/下载会话');assert.deepEqual(['bili','xhs','wechat'].map(f.account),before);
 });
+
+test('下载状态只更新本次使用的内置会话，保留独立的网页身份',()=>{
+  const f=fixture([{id:'yt',platform:'YouTube',status:'会话待检测',loginBackend:'external-chrome',internalSession:{lastSync:123,status:'会话已保存'}}]);
+  const binding={mode:'embedded',internalSync:123};
+  f.manager.markVerified('YouTube','yt',undefined,binding);
+  assert.equal(f.manager.active('YouTube').internalSession.status,'最近解析成功');
+  f.manager.markExpired('YouTube','yt',undefined,{...binding,internalSync:120});
+  assert.equal(f.manager.active('YouTube').internalSession.status,'最近解析成功');
+  f.manager.markExpired('YouTube','yt',undefined,binding);
+  assert.equal(f.manager.active('YouTube').status,'会话待检测');
+  assert.equal(f.manager.active('YouTube').internalSession.status,'需要重新登录');
+});

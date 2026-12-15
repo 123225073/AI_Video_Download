@@ -10,6 +10,7 @@ import {
 import './style.css';
 import './workflow.css';
 import './creator-workflow.css';
+const ManualDialog = React.lazy(() => import('./ManualDialog.jsx'));
 const CreatorPage = React.lazy(() => import('./CreatorPage.jsx'));
 const ContentPage = React.lazy(() => import('./ContentPage.jsx'));
 const ArticlePage = React.lazy(() => import('./ArticlePage.jsx'));
@@ -121,6 +122,7 @@ class PageBoundary extends React.Component {
 }
 
 function App() {
+  const [manualVisible, setManualVisible] = useState(false);
   const [state, setState] = useState(null);
   const [page, setPage] = useState('new');
   const [group, setGroup] = useState(null);
@@ -345,7 +347,7 @@ function App() {
           running={running.length}
           version={state.version}
           settings={() => goSettings(settingsSection)}
-          help={() => safe('openHelp')}
+          help={() => setManualVisible(true)}
         />
         <main ref={mainRef} className="main">
           {state.storageError && <div className="storage-warning" role="alert"><AlertCircle size={17}/>{state.storageError}</div>}
@@ -464,6 +466,11 @@ function App() {
         </div>
       </footer>
 
+      {manualVisible && <PageBoundary page="manual">
+        <React.Suspense fallback={<div className="page-loading" role="status">正在读取使用说明…</div>}>
+          <ManualDialog close={() => setManualVisible(false)} />
+        </React.Suspense>
+      </PageBoundary>}
       <MediaPreview media={state.media} />
 
       {toast && (

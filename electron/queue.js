@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { archiveDirectory, classifyError, safeLog, validSource, mediaKey } from './core.js';
 import { resourceBudget, resourceSampler } from './scheduler.js';
+import { sameVideoSession, collectorSession, usesVideoLogin } from './agent-session.js';
+import { downloadedDigest, localDirectory } from './agent-file.js';
 
 const waiting = t => t.status === 'queued' || t.status === 'retry-wait';
 const running = t => t.status === 'downloading' || t.status === 'processing';
@@ -37,8 +39,10 @@ export class Queue {
     if (this.store.autoSave) this.store.autoSave();
     else this.store.flush();
   }
-  enqueue(items, options = {}) {
+  enqueue(items, options = {}, bindings) {
     if (!Array.isArray(items) || !items.length || items.length > 1000) throw new Error('每次提交 1–1000 条视频，大批量请分批加入；总队列数量不限');
+    const sessions = Array.isArray(bindings) ? bindings : bindings ? [bindings] : null;
+    if (sessions && sessions.length !== items.length) throw Error('AGENT_ACCOUNT_CHANGED');
     const settings = this.store.settings(), prepared = [], skipped = [];
     const pendingKeys = new Set(), damagedKeys = new Set();
     for (const task of this.store.list('task')) {
@@ -46,18 +50,24 @@ export class Queue {
       if (task.status === 'failed' && task.fileId) damagedKeys.add(task.item.key);
     }
     // Prepare the entire bounded IPC batch before writing any task.
-    for (const raw of items) {
+    for (const [index, raw] of items.entries()) {
       validSource(raw.url);
-      const item = { ...raw, key: mediaKey(raw), accountId: this.engine.accounts?.active(raw.platform)?.id || null };
+      const agentSession = sessions && (raw.acquisition === 'wechat-collector' ? collectorSession() : sessions[index]);
+      if (sessions && (!agentSession || raw.platform !== agentSession.platform ||
+          !sameVideoSession(this.engine.accounts, agentSession))) throw Error('AGENT_ACCOUNT_CHANGED');
+      if (agentSession?.state === 'pending') throw Error('AGENT_LOGIN_PENDING');
+      const accountId = agentSession ? agentSession.id :
+        raw.acquisition === 'wechat-collector' ? null : this.engine.accounts?.active(raw.platform)?.id || null;
+      const item = { ...raw, key: mediaKey(raw), accountId };
       if (item.available === false) { skipped.push({ title: item.title, reason: '条目不可用' }); continue; }
       const existing = this.store.get('media', item.key);
       const pending = pendingKeys.has(item.key);
       if (pending || (!options.force && settings.skipDuplicates && reusableMediaSize(existing))) { skipped.push({ title: item.title, reason: pending ? '已在任务队列中' : '文件已在媒体库中' }); continue; }
       prepared.push({
-        id: randomUUID(), item,
+        id: randomUUID(), item, ...(agentSession && { agentSession }),
         options: {
           savePath: options.savePath || settings.savePath,
-          quality: options.quality || settings.quality,
+          quality: agentSession && raw.platform === '视频号' ? 'best' : options.quality || settings.quality,
           archive: options.archive || settings.archive,
           retries: settings.retries,
           force: Boolean(options.force) || damagedKeys.has(item.key)
@@ -146,6 +156,8 @@ export class Queue {
     this.save(task);
     run.promise = (async () => {
       try {
+        if (task.agentSession?.state === 'pending') throw Error('AGENT_LOGIN_PENDING');
+        if (!sameVideoSession(this.engine.accounts, task.agentSession)) throw Error('AGENT_ACCOUNT_CHANGED');
         const existing = this.store.get('media', task.item.key);
         const size = reusableMediaSize(existing);
         if (!task.options.force && this.store.settings().skipDuplicates && size) {
@@ -158,15 +170,22 @@ export class Queue {
           this.save(task);
         }
         let last = 0;
-        const output = await this.engine.download({ ...task, quietDownload }, archiveDirectory(task.options, task.item), controller.signal, p => {
+        const directory = archiveDirectory(task.options, task.item);
+        if (task.agentSession) localDirectory(directory);
+        const output = await this.engine.download({ ...task, quietDownload }, directory, controller.signal, p => {
           if (controller.signal.aborted || this.active.get(task.id) !== run) return;
           if (Date.now() - last < 300 && p.status !== 'processing') return;
           last = Date.now(); task = { ...task, status: p.status || task.status, progress: { ...task.progress, ...p }, message: p.message || (p.status === 'processing' ? '下载完成，正在合并或校验媒体' : '正在下载') }; this.save(task);
         });
         if (controller.signal.aborted) return;
         if (!Number.isFinite(output?.size) || output.size <= 0 || !reusableMediaSize(output)) throw Error('INVALID_MEDIA 文件缺失或已发生变化');
+        if (task.agentSession) {
+          output.sha256 = await downloadedDigest(output, controller.signal);
+          if (controller.signal.aborted) return;
+          if (!sameVideoSession(this.engine.accounts, task.agentSession)) throw Error('AGENT_ACCOUNT_CHANGED');
+        }
         const tags = this.store.get('media', task.item.key)?.tags || [];
-        const media = { ...task.item, ...output, id: task.item.key, downloadedAt: Date.now(), quality: task.options.quality, tags };
+        const media = { ...task.item, ...output, ...(task.agentSession && { agentSession: task.agentSession }), id: task.item.key, downloadedAt: Date.now(), quality: task.options.quality, tags };
         this.store.put('media', media.id, media);
         this.complete({ ...task, ...output, status: 'completed', completedAt: Date.now(), progress: { bytes: output.size, total: output.size }, message: '已保存并通过媒体校验' });
       } catch (error) {
@@ -176,7 +195,8 @@ export class Queue {
         const now = Date.now();
         if (classified.category === 'rate-limit') this.cooldown(task.item.platform, now + 60_000 * Math.min(5, task.attempts));
         else if (classified.category === 'network' && classified.retryable) this.cooldown(task.item.platform, now + 3000);
-        if (classified.category === 'auth' && task.item.accountId) this.engine.accounts?.markExpired?.(task.item.platform, task.item.accountId);
+        if (classified.category === 'auth' && task.item.accountId && usesVideoLogin(task.agentSession) &&
+            sameVideoSession(this.engine.accounts, task.agentSession)) this.engine.accounts?.markExpired?.(task.item.platform, task.item.accountId, undefined, task.agentSession);
         // --no-overwrites would otherwise reuse the same broken file on retry.
         if (reason.includes('INVALID_MEDIA')) task = { ...task, options: { ...task.options, force: true }, fileId: randomUUID() };
         const retry = classified.retryable && task.attempts <= task.options.retries;
@@ -221,7 +241,8 @@ export class Queue {
         if (batch && (action === 'resume' ? task.status !== 'paused' : task.status !== 'failed')) continue;
         if (connectOnce) this.connectionRequests.add(task.id);
         else this.connectionRequests.delete(task.id);
-        this.save({ ...task, item: { ...task.item, accountId: this.engine.accounts?.active(task.item.platform)?.id || null }, status: 'queued', attempts: 0, retryAt: null, message: '等待下载', error: null, logs: '', interrupted: false });
+        const accountId = task.item.acquisition === 'wechat-collector' ? null : task.agentSession ? task.agentSession.id : this.engine.accounts?.active(task.item.platform)?.id || null;
+        this.save({ ...task, item: { ...task.item, accountId }, status: 'queued', attempts: 0, retryAt: null, message: '等待下载', error: null, logs: '', interrupted: false });
       }
     }
     if (pending.length) await Promise.all(pending);

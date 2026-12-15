@@ -114,6 +114,11 @@ export class AccountManager {
   list() { return this.store.list('account').map(a => ({ ...a,...(this.externalBrowser?.mode?{browserMode:this.externalBrowser.mode}:{}), active: this.store.get('active-account', a.platform)?.id === a.id })); }
   account(id) { const a = this.store.get('account', id); if (!a) throw new Error('账号记录不存在'); return a; }
   active(platform) { const id = this.store.get('active-account', platform)?.id; return id ? this.store.get('account', id) : null; }
+  isOpeningLogin(id) { return this.externalOpening.has(id); }
+  hasOpenLogin(id) {
+    const tab = this.externalTabs.get(id), window = this.windows.get(id);
+    return this.isOpeningLogin(id) || !!(tab && !tab.closed) || !!(window && !window.isDestroyed());
+  }
   async fetch(id,url,options={}){
     const a=this.account(id);
     if(a.loginBackend!=='external-chrome')return this.getSession(id).fetch(url,options);
@@ -262,8 +267,26 @@ export class AccountManager {
     return file;
   }
   // Download-engine responses do not verify or invalidate a YouTube browser login.
-  markExpired(platform, id, message = '平台拒绝当前会话，请重新登录') { const a = id ? this.store.get('account', id) : this.active(platform); if (a && !(platform==='YouTube'&&(a.loginBackend==='external-chrome'||a.pendingYoutubeBrowser))) this.save({ ...a, status: '需要重新登录', message }); }
-  markVerified(platform, id, message = '仅代表最近一次解析成功，不保证所有内容均可访问') { const a = id ? this.store.get('account', id) : this.active(platform); if (a?.lastSync && !(platform==='YouTube'&&(a.loginBackend==='external-chrome'||a.pendingYoutubeBrowser))) this.save({ ...a, status: '最近解析成功', lastVerified: Date.now(), message }); }
+  markDownload(platform, id, patch, binding) {
+    const account = id ? this.store.get('account', id) : this.active(platform);
+    if (!account || account.platform !== platform) return;
+    if (binding?.mode === 'embedded' && account.loginBackend === 'external-chrome') {
+      const internal = account.internalSession;
+      if (internal?.lastSync && internal.lastSync === binding.internalSync) {
+        this.save({ ...account, internalSession: { ...internal, ...patch } });
+      }
+      return;
+    }
+    if (platform === 'YouTube' && (account.loginBackend === 'external-chrome' || account.pendingYoutubeBrowser)) return;
+    if (patch.lastVerified && !account.lastSync) return;
+    this.save({ ...account, ...patch });
+  }
+  markExpired(platform, id, message = '平台拒绝当前会话，请重新登录', binding) {
+    this.markDownload(platform,id,{status:'需要重新登录',message},binding);
+  }
+  markVerified(platform, id, message = '仅代表最近一次解析成功，不保证所有内容均可访问', binding) {
+    this.markDownload(platform,id,{status:'最近解析成功',lastVerified:Date.now(),message},binding);
+  }
   async logout(id) {
     this.cancelYoutubeLogin(id);
     const a = this.account(id);

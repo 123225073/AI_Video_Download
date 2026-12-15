@@ -1,8 +1,37 @@
-export const commands = ['help', 'version', 'environment', 'inspect', 'creator', 'search', 'notes', 'clone', 'drafts', 'download', 'tasks', 'task', 'media', 'probe', 'accounts', 'service', 'capabilities', 'call', 'articles'];
-const values = new Set(['limit', 'indices', 'list', 'record', 'output', 'quality', 'archive', 'timeout', 'id', 'action', 'period', 'from', 'to', 'keyword', 'platform', 'data-dir', 'file', 'input']);
-const flags = new Set(['json', 'all', 'no-wait', 'force', 'include-unknown', 'include-downloaded', 'continue', 'refresh', 'help']);
+export const commands = ['help', 'version', 'environment', 'inspect', 'creator', 'search', 'notes', 'clone', 'drafts', 'download', 'fetch', 'tasks', 'task', 'media', 'probe', 'accounts', 'service', 'capabilities', 'call', 'articles'];
+const values = new Set(['limit', 'indices', 'list', 'record', 'output', 'quality', 'archive', 'timeout', 'id', 'action', 'period', 'from', 'to', 'keyword', 'platform', 'data-dir', 'file', 'input', 'account']);
+const flags = new Set(['json', 'all', 'no-wait', 'force', 'include-unknown', 'include-downloaded', 'continue', 'refresh', 'help', 'guest']);
+const platformAliases = new Map([['douyin','抖音'], ['wechat','视频号'], ['xiaohongshu','小红书'], ['bilibili','B站'], ['youtube','YouTube']]);
+const common = ['json', 'timeout', 'data-dir', 'platform'];
+export function checkVideoOptions(command, source, options) {
+  const allowed = command === 'accounts' ? common : [...common, 'input', 'account', 'output', 'id', 'quality', 'force', 'no-wait', 'guest'];
+  if (Object.keys(options).some(k => !allowed.includes(k))) throw Error('该命令不支持这些选项，请查看 help');
+  for (const name of ['json','force','no-wait','guest']) {
+    if (options[name] !== undefined && options[name] !== true) throw Error('开关选项无效');
+  }
+  if (options.timeout !== undefined && (!Number.isInteger(options.timeout) || options.timeout < 1 || options.timeout > 86400)) throw Error('超时时间无效');
+  if (options.platform !== undefined) {
+    const name = platformAliases.get(String(options.platform).toLowerCase()) || options.platform;
+    if (![...platformAliases.values()].includes(name)) throw Error('不支持的平台，请查看 help');
+    options.platform = name;
+  }
+  if (command === 'accounts') {
+    if (source !== undefined) throw Error('查询账号时不接受链接');
+    return;
+  }
+  if ([source, options.id, options.input].filter(v => v !== undefined).length !== 1 ||
+      (source !== undefined && (typeof source !== 'string' || !source.trim() || source.length > 65536)) ||
+      (options.input !== undefined && options.input !== '-')) throw Error('fetch 仅接受一段分享文案、--input - 或 --id 任务ID');
+  if (options.guest && (options.id || options.account)) throw Error('--guest 不能与 --account 或 --id 同用');
+  if (options.id && (options.quality || options.force)) throw Error('查询已有任务时不能改变画质或重新下载');
+  for (const name of ['id','account']) {
+    if (options[name] !== undefined && (typeof options[name] !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(options[name]))) throw Error('请提供有效的任务或账号 ID');
+  }
+  if (options.quality !== undefined && !['best','1080','720','480'].includes(options.quality)) throw Error('无效画质');
+  if (options.output !== undefined && (typeof options.output !== 'string' || !options.output.trim() || options.output.includes('\0'))) throw Error('保存目录无效');
+}
 export function usage() {
-  return { name: 'fengsha-cli', format: 'JSON', commands: {
+  return { name: 'fengsha-cli', format: 'JSON', loginPolicy: '默认复用当前 Windows 用户在下载器中已保存的可用登录。无需指定账号或先执行 accounts。仅当用户明确要求不使用登录时，为支持的平台添加 --guest。', commands: {
     capabilities:'capabilities [操作名] 查看操作及具名参数',
     call:'call <操作名> [--input UTF-8参数.json 或 - 从stdin读取]',
     articles:'articles <文章链接> 或 articles --id 已保存文章ID [--output 导出父目录]；不带参数列出文章库',
@@ -15,7 +44,9 @@ export function usage() {
     download: 'download <链接> 或 --list 清单.json 或 --record ID [--indices 1,2 | --all] [--output 目录] [--quality best|1080|720|480] [--archive flat|author|collection] [--no-wait]',
     tasks: 'tasks [--id ID]', task: 'task --id ID --action pause|resume|retry|cancel',
     media: 'media [--id ID]', probe: 'probe --file 本地视频路径',
-    accounts: 'accounts（仅返回账号状态，不返回会话）', environment: 'environment',
+    accounts: 'accounts [--platform 抖音|视频号|小红书|B站|YouTube] 查看当前账号、登录记录和可用下载方式，不返回凭据',
+    fetch: 'fetch <分享文案> 或 fetch --input -（标准输入 UTF-8 文本）或 fetch --id 任务ID [--account 当前账号ID | --guest] [--platform 平台] [--output 目录] [--quality best|1080|720|480] [--force] [--no-wait]。默认复用已有登录。--account 仅校验当前身份，--guest 仅用于 B站、小红书、YouTube 的公开单视频。仅在 ok 和 data.ready 均为 true 时使用 data.filePath、size、sha256',
+    environment: 'environment',
     service: 'service 或 service stop（仅停止空闲后台实例）', version: 'version', help: 'help'
   }, common: { '--data-dir': '可选隔离资料目录，默认与桌面应用共享', '--timeout': '秒，默认 3600；超时不取消已经入队的下载', '--json': '默认就是 JSON；stdout 仅输出一个 JSON 对象' }, exitCodes: { 0: '完成', 1: '运行失败', 2: '参数或选择错误', 3: '等待超时，任务可能仍在运行', 4: '部分下载失败 / 清单读取未完成' } };
 }
@@ -26,6 +57,7 @@ export function parseArgs(argv) {
     if (arg === '--') { positional.push(...argv.slice(i + 1)); break; }
     if (!arg.startsWith('--')) { positional.push(arg); continue; }
     const [name, ...tail] = arg.slice(2).split('=');
+    if (Object.hasOwn(options, name)) throw Error('同一选项只能提供一次');
     if (flags.has(name)) { if (tail.length) throw new Error(`参数 --${name} 不接受值`); options[name] = true; }
     else if (values.has(name)) {
       const value = tail.length ? tail.join('=') : argv[++i];
@@ -36,7 +68,7 @@ export function parseArgs(argv) {
   let command = positional.shift() || 'help';
   if (options.help) command = 'help';
   if (!commands.includes(command)) throw new Error(`未知命令 ${command}`);
-  if (positional.length > 1 || (positional.length && !['inspect', 'creator', 'search', 'notes', 'download', 'service', 'capabilities', 'call', 'articles'].includes(command))) throw new Error('位置参数过多；请将分享文案和含空格路径放在引号中');
+  if (positional.length > 1 || (positional.length && !['inspect', 'creator', 'search', 'notes', 'download', 'fetch', 'service', 'capabilities', 'call', 'articles'].includes(command))) throw new Error('位置参数过多；请将分享文案和含空格路径放在引号中');
   for (const name of ['limit', 'timeout']) if (options[name] !== undefined) {
     const n = Number(options[name]); if (!Number.isInteger(n) || n < 1 || n > (name === 'limit' ? 100000 : 86400)) throw new Error(`--${name} 超出允许范围`); options[name] = n;
   }
@@ -54,7 +86,10 @@ export function parseArgs(argv) {
   if (command === 'task' && (!options.id || !['pause', 'resume', 'retry', 'cancel'].includes(options.action))) throw new Error('task 需要 --id 与有效 --action');
   if (command === 'service' && positional[0] && positional[0] !== 'stop') throw new Error('service 仅支持 stop');
   if (command === 'call' && !positional[0]) throw Error('请指定操作名');
-  if (options.input && command !== 'call') throw Error('--input 仅用于 call');
+  if (options.input && !['call','fetch'].includes(command)) throw Error('--input 仅用于 call 或 fetch');
+  if (options.guest && command !== 'fetch') throw Error('--guest 仅适用于 fetch 单视频下载');
+  if (options.account && command !== 'fetch') throw Error('--account 仅用于 fetch');
+  if (['accounts','fetch'].includes(command)) checkVideoOptions(command, positional[0], options);
   if (command === 'articles' && ((options.id && positional[0]) || (options.output && !options.id && !positional[0]))) throw Error('导出时请选择一个链接或文章 ID');
   return { command, source: positional[0], options };
 }

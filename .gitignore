@@ -52,3 +52,7 @@ __pycache__/
 docs/调研-*/
 
 /bin/collector/collector-content.js
+.npmrc
+*.out
+*.err
+**/qa-screenshots/

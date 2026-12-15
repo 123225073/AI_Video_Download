@@ -6,6 +6,7 @@ export { command, stopProcess } from './process-output.js';
 import { platformOf, validSource, cleanName, mediaKey, safeLog, classifyError } from './core.js';
 import { thumbnailUrl } from './thumbnail.js';
 import { wechatFeedId, wechatVideoLocator } from './wechat-creators.js';
+import { sameVideoSession } from './agent-session.js';
 
 export function videoFormat(quality) {
   if (quality === 'best') return 'bv*+ba/b';
@@ -22,42 +23,53 @@ export function videoFormat(quality) {
 
 export class Engine {
   constructor(bin, accounts, wechat) { this.bin = bin; this.accounts = accounts; this.wechat = wechat; }
-  async douyinInfo(url, accountId, signal) {
+  async douyinInfo(url, accountId, signal, agentSession) {
     const timeout = AbortSignal.timeout(45000);
     const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
     bounded.throwIfAborted();
     const browser = this.douyinBrowser();
-    try { return await browser.videoInfo(url, accountId, bounded); }
+    try { return await browser.videoInfo(url, accountId, bounded, agentSession?.mode === 'embedded'); }
     catch (error) {
       if (timeout.aborted && !signal?.aborted) throw new Error('network 抖音页面响应超时');
       throw error;
     }
     finally { browser.close(); }
   }
-  async arguments(platform, accountId) {
+  async arguments(platform, accountId, agentSession) {
     const args = ['--ignore-config', '--no-warnings', '--no-check-formats', '--socket-timeout', '25', '--ffmpeg-location', path.join(this.bin, 'ffmpeg'), '--js-runtimes', `node:${path.join(this.bin, 'node', 'node.exe')}`];
-    if (platform !== '视频号') { const cookie = await this.accounts?.cookieFile(platform, accountId); if (cookie) args.push('--cookies', cookie); }
+    if (agentSession && platform === '抖音' && agentSession.state !== 'saved') throw Error('AGENT_LOGIN_REQUIRED');
+    if (platform !== '视频号' && (!agentSession || agentSession.mode === 'embedded')) {
+      const cookie = await this.accounts?.cookieFile(platform, accountId);
+      if (!cookie && agentSession) throw Error('AGENT_LOGIN_REQUIRED');
+      if (cookie) args.push('--cookies', cookie);
+    }
     return args;
   }
-  async parse(url, { limit = 30, signal, allowCollector = true, sourceItem, quiet = false } = {}) {
+  async parse(url, { limit = 30, signal, allowCollector = true, sourceItem, quiet = false, agentSession } = {}) {
     validSource(url);
     const platform = platformOf(url);
-    const account = this.accounts?.active(platform);
+    if (agentSession?.state === 'pending') throw Error('AGENT_LOGIN_PENDING');
+    if (!sameVideoSession(this.accounts, agentSession)) throw Error('AGENT_ACCOUNT_CHANGED');
+    if (agentSession && agentSession.platform !== platform) throw Error('AGENT_ACCOUNT_CHANGED');
+    if (agentSession && platform === '抖音' && agentSession.state !== 'saved') throw Error('AGENT_LOGIN_REQUIRED');
+    const guest = agentSession?.mode === 'guest';
+    const account = guest ? null : this.accounts?.active(platform);
     if (platform === '抖音' && this.douyinBrowser) {
-      const data = await this.douyinInfo(url, account?.id, signal);
-      this.accounts?.markVerified(platform, account?.id);
+      const data = await this.douyinInfo(url, account?.id, signal, agentSession);
+      if (!sameVideoSession(this.accounts, agentSession)) throw Error('AGENT_ACCOUNT_CHANGED');
+      if (!agentSession || agentSession.state === 'saved') this.accounts?.markVerified(platform, account?.id);
       return { url, platform, title: data.title, total: 1, complete: true, items: [this.item(data, data.webpage_url, platform)], accountId: account?.id || null };
     }
     if (platform === '视频号') {
       const source=new URL(url),collected=source.hostname==='channels.weixin.qq.com'&&source.pathname==='/web/pages/feed';
       const oid=source.searchParams.get('oid'),sourceId=wechatFeedId(oid)||oid,locator=wechatVideoLocator(url,sourceItem);
       if(collected&&(!sourceId||!/^[\w=-]{1,280}$/.test(sourceId)))throw new Error('视频号作品标识无效，请从搜索结果重新选择原作品');
-      if(collected){const saved=this.wechat.collector?.cached?.(locator||{sourceId});if(saved)return {url,platform,title:saved.info.title,total:1,complete:true,items:[{...this.item(saved.info,url,platform),acquisition:'wechat-collector',objectNonceId:saved.objectNonceId}]};}
+      if(collected){const saved=this.wechat.collector?.cached?.(locator||{sourceId});if(saved)return {url,platform,title:saved.info.title,total:1,complete:true,items:[{...this.item(saved.info,url,platform),accountId:null,acquisition:'wechat-collector',objectNonceId:saved.objectNonceId}]};}
       if(!allowCollector&&collected)throw Object.assign(new Error('旧记录没有可下载媒体。请粘贴原视频的公开分享链接，或导入本地视频；视频处理不会打开微信页面等待。'),{code:'VIDEO_SHARE_REQUIRED'});
       if(!allowCollector&&!account?.lastSync)throw new Error('WECHAT_LOGIN_REQUIRED');
       if ((collected || !account?.lastSync) && this.wechat.collector?.config().enabled) {
         const selected=locator||(collected?{url,acquisition:'wechat-collector',sourceId,objectNonceId:wechatFeedId(source.searchParams.get('nid'))||source.searchParams.get('nid')||'',creatorId:source.searchParams.get('username')||undefined}:{url});
-        const run=async()=>{const result=await this.wechat.collector.resolve(selected,signal);return {url,platform,title:result.info.title,total:1,complete:true,items:[{...this.item(result.info,url,platform),acquisition:'wechat-collector',objectNonceId:result.objectNonceId}]};};
+        const run=async()=>{const result=await this.wechat.collector.resolve(selected,signal);return {url,platform,title:result.info.title,total:1,complete:true,items:[{...this.item(result.info,url,platform),accountId:null,acquisition:'wechat-collector',objectNonceId:result.objectNonceId}]};};
         return this.wechat.connection ? this.wechat.connection.withConnection(signal,run,['detail'],{ quiet }) : run();
       }
       if(collected)throw new Error('请在设置启用视频号采集连接，搜索作品使用该连接取得原素材');
@@ -65,18 +77,24 @@ export class Engine {
       const result = await this.wechat.resolve(url, account.id, signal);
       return { url, platform, title: result.info.title, total: 1, complete: true, items: [this.item(result.info, url, platform)] };
     }
-    const args = await this.arguments(platform, account?.id);
+    const args = await this.arguments(platform, account?.id, agentSession);
     args.push('--dump-single-json', '--skip-download', '--flat-playlist', '--playlist-end', String(limit), '--', url);
     let data, metadataOnly = false;
     try { data = JSON.parse(await command(path.join(this.bin, 'yt-dlp.exe'), args, { signal })); }
     catch (error) {
+      // The metadata fallback chooses its own backend from accountId. A pinned
+      // request may only use it when it resolves to the same embedded session.
+      if (agentSession && (agentSession.mode !== 'embedded' || account?.loginBackend === 'external-chrome' ||
+          !sameVideoSession(this.accounts, agentSession))) throw error;
       if (signal?.aborted || platform !== 'B站' || !this.bilibili || classifyError(error.message).category === 'restricted') throw error;
       data = await this.bilibili.detail(url, account?.id, signal);
       if (!data) throw error;
       data.webpage_url = url; metadataOnly = true;
       if (data.pages?.length > 1 && !new URL(url).searchParams.has('p')) data.entries = data.pages.slice(0, limit).map(page => ({ ...data, pages: undefined, webpage_url: `https://www.bilibili.com/video/${data.id}?p=${page.page}`, title: `${data.title} · ${page.part}`, duration: page.duration }));
     }
-    this.accounts?.markVerified(platform, account?.id);
+    if (!sameVideoSession(this.accounts, agentSession)) throw Error('AGENT_ACCOUNT_CHANGED');
+    // A public extraction without session data says nothing about the login.
+    if (args.includes('--cookies') && !metadataOnly) this.accounts?.markVerified(platform, account?.id, undefined, agentSession);
     const entries = data.entries ? data.entries.filter(Boolean) : [data];
     const source = new URL(url);
     let biliPages = metadataOnly ? data.pages || [] : [];
@@ -97,12 +115,12 @@ export class Engine {
         entry = { ...entry, title: entry.title || page?.part || `第 ${part} P · ${data.title || '视频'}`, duration: entry.duration || page?.duration, uploader: entry.uploader || data.uploader, thumbnail: entry.thumbnail || data.thumbnail };
       }
       if (!entryUrl?.startsWith('http')) entryUrl = platform === 'YouTube' ? `https://www.youtube.com/watch?v=${entry.id}` : url;
-      return this.item({ ...entry, channel_id: entry.channel_id || data.channel_id, uploader_id: entry.uploader_id || data.uploader_id, channel_url: entry.channel_url || data.channel_url, uploader_url: entry.uploader_url || data.uploader_url }, entryUrl, platform, data.entries ? data.title : null, part);
+      return this.item({ ...entry, channel_id: entry.channel_id || data.channel_id, uploader_id: entry.uploader_id || data.uploader_id, channel_url: entry.channel_url || data.channel_url, uploader_url: entry.uploader_url || data.uploader_url }, entryUrl, platform, data.entries ? data.title : null, part, account?.id || null);
     });
     const total = Number(biliPages.length || data.playlist_count || data.n_entries || entries.length);
     return { url, platform, title: data.title || '解析结果', total, complete: !data.entries || (Boolean(biliPages.length || data.playlist_count || data.n_entries) && total <= entries.length), items, metadataOnly, accountId: account?.id || null };
   }
-  item(data, url, platform, collection = null, part = null) {
+  item(data, url, platform, collection = null, part = null, accountId = this.accounts?.active(platform)?.id || null) {
     const formats = (data.formats || []).filter(f => !f.has_drm && f.vcodec !== 'none');
     const image = [data.thumbnail, ...(data.thumbnails || []).map(t => t.url).reverse()].map(thumbnailUrl).find(Boolean) || '';
     const timestamp = Number(data.timestamp), date = new Date(timestamp * 1000);
@@ -115,7 +133,7 @@ export class Engine {
       available: !['private', 'premium_only', 'subscriber_only'].includes(data.availability),
       publishedAt: data.upload_date || (timestamp > 0 && timestamp < 253402300800 && Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10).replaceAll('-', '') : null),
       creatorId: String(data.channel_id || data.uploader_id || ''), creatorUrl: data.channel_url || data.uploader_url || null, creatorAvatar: data.uploader_avatar || '',
-      accountId: this.accounts?.active(platform)?.id || null
+      accountId
     };
     item.key = mediaKey(item); return item;
   }
@@ -190,7 +208,8 @@ export class Engine {
         return this.wechat.connection.withConnection(signal,run,['detail'],{quiet: task.quietDownload === true});
       }
     }
-    const args = await this.arguments(task.item.platform, task.item.accountId);
+    const args = await this.arguments(task.item.platform, task.item.accountId, task.agentSession);
+    if (!sameVideoSession(this.accounts, task.agentSession)) throw Error('AGENT_ACCOUNT_CHANGED');
     const format = videoFormat(task.options.quality);
     const filename = `${task.item.key.slice(0, 12)}${task.options.force ? `-${(task.fileId || task.id).slice(0, 8)}` : ''}-${task.options.quality}-${cleanName(task.item.title)}`;
     // The destination and title are literals, even when they contain yt-dlp's "%" syntax.
@@ -199,7 +218,8 @@ export class Engine {
     if (task.item.platform === 'B站' && task.item.part) args.push('--playlist-items', String(task.item.part));
     let input, finalFile = null, expectAudio = false;
     if (task.item.platform === '抖音' && this.douyinBrowser) {
-      const data = await this.douyinInfo(task.item.url, task.item.accountId, signal);
+      const data = await this.douyinInfo(task.item.url, task.item.accountId, signal, task.agentSession);
+      if (!sameVideoSession(this.accounts, task.agentSession)) throw Error('AGENT_ACCOUNT_CHANGED');
       if (data.id !== task.item.sourceId || task.item.creatorId && data.channel_id !== task.item.creatorId) throw new Error('原视频或作者身份发生变化，已停止下载，请重新识别');
       // Signed media URLs belong to this transfer only. Use yt-dlp's stdin
       // protocol instead of persisting the URLs or putting them on the command line.
