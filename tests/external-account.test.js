@@ -7,6 +7,7 @@ import {EventEmitter} from 'node:events';
 import {randomUUID} from 'node:crypto';
 import * as cookies from '../electron/account-session.js';
 import {externalLoginState} from '../electron/external-login.js';
+import {platforms} from '../electron/core.js';
 import {externalApiSpec,externalPageFetch,abortableApi} from '../electron/external-account-api.js';
 
 const source=fs.readFileSync(new URL('../electron/accounts.js',import.meta.url),'utf8');
@@ -35,16 +36,95 @@ function fixture(initial=[],options={}){
     async status(){return {available:true,message:'Chrome 已接入'};},
     async open(url,options){if(this.failOpen)throw Error(this.failOpen);calls.push(['chrome-open',url,plain(options)]);const tab={url,closed:false,async show(){calls.push(['chrome-show']);},async close(){this.closed=true;calls.push(['chrome-close']);},async evaluate(expression){calls.push(['chrome-evaluate',expression]);if(expression.includes('externalPageFetch')){if(browser.holdApi)await new Promise(resolve=>browser.releaseApi=resolve);return browser.apiResponse;}return browser.loginState;}};tabs.push(tab);return tab;},
     async clearCookies(){throw Error('Must never clear Chrome cookies');},async exportCookies(){throw Error('Must never export Chrome cookies');}};
-  const sandbox={fs:fakeFS,path,randomUUID,EventEmitter,...cookies,externalLoginState,externalApiSpec,externalPageFetch,abortableApi,Buffer,BrowserWindow:FakeWindow,
+  const sandbox={fs:fakeFS,path,randomUUID,EventEmitter,platforms,...cookies,externalLoginState,externalApiSpec,externalPageFetch,abortableApi,Buffer,BrowserWindow:FakeWindow,
     session:{fromPath:directory=>sessionFor(path.basename(directory))},
     safeStorage:{isEncryptionAvailable:()=>true,encryptString:value=>{calls.push(['encrypt-internal']);return Buffer.from(value);},decryptString:value=>{calls.push(['decrypt-internal']);return value.toString();}},
     setTimeout,clearTimeout,AbortController};
   vm.createContext(sandbox);vm.runInContext(source.replace(/^import .*;\r?\n/gm,'').replace(/^export /gm,'')+'\nglobalThis.AccountManager=AccountManager',sandbox);
   const manager=new sandbox.AccountManager(store,'fixture-accounts',()=>{}, {externalBrowser:browser,...options});
-  return {manager,store,browser,calls,files,tabs,sessionFor,account:id=>store.get('account',id)};
+  return {manager,store,browser,calls,files,tabs,sessionFor,account:id=>store.get('account',id),sandbox};
 }
 const oldAccount=(platform='小红书',id='old')=>({id,platform,name:'原正常账号',status:'会话已保存',lastSync:100,lastVerified:200});
 const credentials=calls=>calls.filter(([kind])=>/cookie-|storage-|encrypt|decrypt|file-write|file-unlink/.test(kind));
+
+test('只复用同平台未验证的默认草稿，保留原下载账号及自定义备注',()=>{
+  const f=fixture([oldAccount('视频号','saved')]);
+  const draft=f.manager.add('视频号','');
+  assert.equal(f.manager.add('视频号','   ').id,draft.id);
+  assert.notEqual(f.manager.add('视频号','有备注').id,draft.id);
+  assert.notEqual(f.manager.add('抖音','').id,draft.id);
+  assert.equal(f.manager.active('视频号').id,'saved');
+  f.manager.save({...draft,lastSync:100});
+  assert.notEqual(f.manager.add('视频号','').id,draft.id);
+  assert.notEqual(f.manager.add('YouTube','').id,f.manager.add('YouTube','').id);
+});
+
+function pollingFixture(){
+  const f=fixture([{platform:'抖音',id:'d',status:'未登录'}]);
+  f.browser.mode='managed';
+  const timers=new Set();
+  f.sandbox.setTimeout=fn=>{timers.add(fn);return fn;};
+  f.sandbox.clearTimeout=fn=>timers.delete(fn);
+  f.tick=async()=>{const [fn]=timers;assert.ok(fn);timers.delete(fn);await fn();};
+  f.timers=timers;
+  return f;
+}
+
+test('无需窗口焦点，加载中和验证中持续检测，成功只写一次并停止',async()=>{
+  const f=pollingFixture();
+  await f.manager.openExternalLogin('d');
+  await f.tick();
+  assert.equal(f.account('d').lastSync,undefined);
+  f.browser.loginState={authenticated:true};
+  await f.tick();
+  assert.equal(f.account('d').status,'网页登录已确认');
+  assert.ok(f.account('d').webVerifiedAt);
+  assert.equal(f.timers.size,0);
+  assert.equal(f.manager.loginWatches.size,0);
+  assert.equal(f.tabs.length,1);
+  assert.equal((await f.manager.complete('d',{automatic:true})).verified,false);
+});
+
+test('页面关闭停止后台检测，不反复弹窗，重启也不显示永久登录中',async()=>{
+  const f=pollingFixture();
+  await f.manager.openExternalLogin('d');
+  const restarted=fixture([f.account('d')]);
+  await restarted.manager.restore();
+  assert.equal(restarted.account('d').status,'网页登录待确认');
+  await f.tabs[0].close();await f.tick();
+  assert.equal(f.account('d').status,'网页登录待确认');
+  assert.equal(f.tabs.length,1);assert.equal(f.timers.size,0);
+});
+
+test('焦点与轮询共用一次检测，退出后忽略延迟的成功结果',async()=>{
+  const f=pollingFixture();
+  await f.manager.openExternalLogin('d');
+  let calls=0,release;
+  f.tabs[0].evaluate=()=>{calls++;return new Promise(resolve=>release=resolve);};
+  const first=f.tick();
+  const second=f.manager.complete('d',{automatic:true});
+  assert.equal(calls,1);
+  await f.manager.logout('d');
+  release({authenticated:true});
+  await assert.rejects(second,/会话已变化/);await first;
+  assert.equal(f.timers.size,0);assert.equal(f.account('d').lastSync,null);
+});
+
+test('新增 B站、YouTube 账号只打开对应平台，元宝仅用于视频号',async()=>{
+  const manual=[];
+  const f=fixture([oldAccount('视频号','wx')],{youtubeLogin:{
+    async open(id){manual.push(id);return {kind:'chrome',name:'Chrome'};}
+  }});
+  const bili=f.manager.add('B站','同名备注');
+  const yt=f.manager.add('YouTube','同名备注');
+  await f.manager.openExternalLogin(bili.id);
+  await f.manager.openExternalLogin(yt.id);
+  assert.deepEqual(f.tabs.map(t=>t.url),['https://www.bilibili.com/']);
+  assert.deepEqual(manual,[yt.id]);
+  assert.equal(f.account('wx').lastSync,100);
+  await f.manager.openExternalLogin('wx');
+  assert.deepEqual(f.tabs.map(t=>t.url),['https://www.bilibili.com/','https://yuanbao.tencent.com/']);
+});
 
 test('YouTube 本人登录只在用户点击检测后确认，不读取凭据或提前连接浏览器',async()=>{
   const calls=[],profile={};

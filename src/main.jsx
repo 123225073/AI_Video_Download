@@ -206,10 +206,29 @@ function App() {
     };
   }, [bootAttempt]);
 
+  const previousAccounts = React.useRef(null);
+  useEffect(() => {
+    if (!state?.accounts) return;
+    const previous = previousAccounts.current;
+    previousAccounts.current = new Map(state.accounts.map(a => [a.id, a.webVerifiedAt]));
+    if (!previous) return;
+    const confirmed = state.accounts.filter(a => a.webVerifiedAt && a.webVerifiedAt !== previous.get(a.id) && a.lastSync === a.webVerifiedAt);
+    if (confirmed.length) {
+      const platforms = confirmed.map(a => a.platform === '视频号' ? '腾讯元宝（视频号链接解析）' : a.platform);
+      setToast({ message: platforms.join('、') + ' 网页登录已确认', waitForFocus: true });
+    }
+  }, [state?.accounts]);
+
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 6000);
-    return () => clearTimeout(timer);
+    let timer;
+    const dismissLater = () => { timer = setTimeout(() => setToast(null), 6000); };
+    if (toast.waitForFocus && !document.hasFocus()) window.addEventListener('focus', dismissLater, { once: true });
+    else dismissLater();
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('focus', dismissLater);
+    };
   }, [toast]);
 
   const perform = async (name, ...args) => {
@@ -1275,30 +1294,61 @@ function MediaLibrary({ onVideo, state, safe, perform, notify, newDownload, tran
 }
 
 function Accounts({ state, safe, perform, notify, filter, setFilter }) {
-  const [adding, setAdding] = useState(false);
-  const [platform, setPlatform] = useState('视频号');
+  const [platform, setPlatform] = useState(null);
+  const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
   const [removing, setRemoving] = useState(null);
   const [deleting, setDeleting] = useState(false);
   const [removeError, setRemoveError] = useState(null);
 
-  const visible = state.accounts.filter(a => filter === '全部平台' || a.platform === filter);
-  const browserLogin = useAccountBrowserLogin(perform, notify);
+  const [showDrafts, setShowDrafts] = useState(false);
+  const browserLogin = useAccountBrowserLogin(perform, notify, state.accounts);
+  const hasPrimary = state.accounts.some(a => a.platform === '视频号' && a.active && a.lastSync);
+  const drafts = new Set(state.accounts.filter(a =>
+    hasPrimary && a.platform === '视频号' && !a.active && a.name === '视频号账号' &&
+    !a.lastSync && !a.lastVerified && !a.webVerifiedAt && !a.internalSession && !a.loginBackend &&
+    ['未登录', 'Chrome 登录待确认', '网页登录待确认'].includes(a.status) &&
+    !browserLogin.opened.has(a.id) && !browserLogin.errors[a.id] && browserLogin.busy?.id !== a.id
+  ).map(a => a.id));
+  const listed = state.accounts.filter(a => showDrafts || !drafts.has(a.id));
+  const visible = listed.filter(a => filter === '全部平台' || a.platform === filter);
+  function openAddAccount() {
+    setPlatform(PLATFORMS.includes(filter) ? filter : '');
+    setName('');
+  }
+  function closeAddAccount() {
+    if (!creating) setPlatform(null);
+  }
+  async function addAndLogin() {
+    if (!platform || creating || browserLogin.busy) return;
+    setCreating(true);
+    try {
+      const account = await perform('addAccount', platform, name);
+      setFilter(account.platform);
+      setPlatform(null);
+      await browserLogin.open(account);
+    } catch {
+      // perform reports creation errors. Keep the draft available for retry.
+    } finally {
+      setCreating(false);
+    }
+  }
+  const addButton = (
+    <Button variant="primary" disabled={creating || !!browserLogin.busy} onClick={openAddAccount}>
+      <Plus size={16} />添加账号
+    </Button>
+  );
   const youtube = filter === 'YouTube';
   const steps = youtube
     ? ['打开浏览器登录窗口', '在 YouTube 点「登录」，完成 Google 验证', '看到右上角头像后，关闭这个窗口', '回到这里点「检测登录」']
-    : ['选择平台并添加账号', '本人在官网完成登录', '返回软件确认登录状态', 'YouTube 请关闭登录窗口后手动检测'];
+    : ['已有账号直接打开官方网页登录', '在官网完成登录，保留网页直到收到确认', '若未收到提示，点击「检测登录」', 'YouTube 请关闭登录窗口后手动检测'];
 
   return (
     <>
       <Heading
         title="账号管理"
         subtitle="管理本机账号和网页登录，查看各平台的验证状态"
-        action={
-          <Button variant="primary" onClick={() => { setPlatform(filter === '全部平台' ? '视频号' : filter); setAdding(true); }}>
-            <Plus size={16} />添加账号
-          </Button>
-        }
+        action={addButton}
       />
 
       {youtube ? <section className="panel youtube-login-notice" aria-label="YouTube 登录说明">
@@ -1314,14 +1364,20 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
 
       <div className="task-tabs account-tabs">
         {['全部平台', ...PLATFORMS].map(p => {
-          const count = p === '全部平台' ? state.accounts.length : state.accounts.filter(a => a.platform === p).length;
+          const count = p === '全部平台' ? listed.length : listed.filter(a => a.platform === p).length;
           return (
-            <button key={p} className={filter === p ? 'selected' : ''} onClick={() => setFilter(p)}>
+            <button key={p} className={filter === p ? 'selected' : ''} onClick={() => { setShowDrafts(false); setFilter(p); }}>
               {p} {count > 0 && <small>{count}</small>}
             </button>
           );
         })}
       </div>
+
+      {drafts.size > 0 && (filter === '全部平台' || filter === '视频号') && (
+        <button className="text-button account-drafts" aria-expanded={showDrafts} onClick={() => setShowDrafts(v => !v)}>
+          {showDrafts ? '收起' : '展开'} {drafts.size} 条未完成的视频号记录
+        </button>
+      )}
 
       <div className="account-layout">
         <div className="account-list">
@@ -1332,7 +1388,9 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
                 <h3>
                   {a.name}
                   {a.active && <Badge tone="blue">{a.platform==='YouTube'?'当前账号':'下载使用中'}</Badge>}
-                  <Badge tone={a.pendingYoutubeBrowser || a.status === '需要重新登录' ? 'amber' : ['最近解析成功','网页登录已确认'].includes(a.status) ? 'green' : ''}>{a.pendingYoutubeBrowser?'待检测':a.status}</Badge>
+                  <Badge tone={a.pendingYoutubeBrowser || /需要重新登录|待确认|登录中/.test(a.status) ? 'amber' : ['最近解析成功','网页登录已确认','Chrome 登录已确认'].includes(a.status) ? 'green' : ''}>
+                    {a.pendingYoutubeBrowser ? '待检测' : a.status === 'Chrome 登录待确认' ? '网页登录待确认' : a.status}
+                  </Badge>
                 </h3>
                 <p>
                   <Platform name={a.platform} />
@@ -1341,7 +1399,8 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
                     : a.message || (a.platform==='YouTube'?'独立窗口登录。登录后关闭窗口，回到这里检测。':'在官方窗口完成登录，再保存本机会话')}</span>
                 </p>
                 <small>
-                  {a.lastVerified ? (a.youtubeBrowser?'上次确认网页登录 ':'最近解析成功：')+date(a.lastVerified) : a.lastSync ? `会话保存于：${date(a.lastSync)}` : '尚未保存登录会话'}
+                  {a.lastVerified ? (a.youtubeBrowser || a.webVerifiedAt === a.lastVerified || /登录已确认/.test(a.status) ? '上次确认网页登录 ' : '最近解析成功 ')+date(a.lastVerified)
+                    : a.lastSync ? `会话保存于 ${date(a.lastSync)}` : a.status === '登录中' && a.pendingLoginBackend ? '正在自动检测网页登录…' : a.pendingLoginBackend ? '尚未确认网页登录' : '尚未保存登录会话'}
                 </small>
               </div>
               <div className="account-actions">
@@ -1371,7 +1430,7 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
                 icon={Users}
                 title="还没有添加平台账号"
                 text="公开视频可以先尝试无账号下载；需要登录时，在这里添加独立的平台账号。"
-                action={<Button variant="primary" onClick={() => setAdding(true)}><Plus size={16} />添加账号</Button>}
+                action={addButton}
               />
             </section>
           )}
@@ -1420,34 +1479,27 @@ function Accounts({ state, safe, perform, notify, filter, setFilter }) {
         </Modal>
       )}
 
-      {adding && (
-        <Modal title="添加平台账号" close={() => setAdding(false)}>
+      {platform !== null && (
+        <Modal title="添加平台账号" close={closeAddAccount}>
           <label>
             平台
-            <select className="full-input" value={platform} onChange={e => setPlatform(e.target.value)}>
+            <select className="full-input" autoFocus={!platform} disabled={creating} value={platform} onChange={e => setPlatform(e.target.value)}>
+              <option value="" disabled>请选择登录平台</option>
               {PLATFORMS.map(p => <option key={p}>{p}</option>)}
             </select>
           </label>
           <label>
             账号备注
-            <input className="full-input" autoFocus placeholder="例如：工作账号、素材账号" value={name} maxLength={40} onChange={e => setName(e.target.value)} />
+            <input className="full-input" autoFocus={!!platform} disabled={creating} placeholder="例如：工作账号、素材账号" value={name} maxLength={40} onChange={e => setName(e.target.value)} />
           </label>
-          <p className="hint">{platform==='YouTube'?'将打开独立浏览器。登录后关闭该窗口，回到软件点「检测登录」。':'同一平台可添加多个账号，每个平台选一个用于下载。'}</p>
+          <p className="hint">{!platform ? '请选择要登录的平台。'
+            : platform === 'YouTube' ? '将在独立浏览器打开 YouTube。登录后关闭该窗口，回到软件点「检测登录」。'
+            : platform === '视频号' ? '将打开腾讯元宝，用于解析视频号分享链接。'
+            : `将打开${platform}官网。登录后回到软件检测登录状态。`}</p>
           <div className="modal-actions">
-            <Button onClick={() => setAdding(false)}>取消</Button>
-            <Button
-              variant="primary"
-              onClick={async () => {
-                try {
-                  const a = await perform('addAccount', platform, name);
-                  if(platform==='YouTube')setFilter(platform);
-                  setAdding(false);
-                  setName('');
-                  await browserLogin.open(a);
-                } catch {}
-              }}
-            >
-              添加并打开官方登录
+            <Button disabled={creating} onClick={closeAddAccount}>取消</Button>
+            <Button variant="primary" disabled={!platform || creating || !!browserLogin.busy} onClick={addAndLogin}>
+              {creating ? '正在添加…' : '添加并打开官方登录'}
             </Button>
           </div>
         </Modal>

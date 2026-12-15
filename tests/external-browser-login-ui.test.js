@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild';
 import {chromium} from 'playwright';
+import {externalLoginState} from '../electron/external-login.js';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 
@@ -43,6 +44,7 @@ test('账号页 Chrome 默认登录：状态真实、同会话采集、保留内
           return value;
         }
         if(method==='addAccount'){
+          if(window.holdAdd)await new Promise(resolve=>window.releaseAdd=resolve);
           const next={...base(),id:'account-added',platform:args[0],name:args[1]||'新增账号'};setAccounts(old=>[...old,next]);return next;
         }
         throw Error('Unexpected fixture method '+method);
@@ -57,6 +59,96 @@ test('账号页 Chrome 默认登录：状态真实、同会话采集、保留内
   for(const file of bundled.outputFiles){if(file.path.endsWith('.css'))await page.addStyleTag({content:file.text});if(file.path.endsWith('.js'))await page.addScriptTag({content:file.text});}
   const mount=options=>page.evaluate(options=>window.mountAccounts(options),options),button=name=>page.getByRole('button',{name,exact:true});
   const actions=()=>page.evaluate(()=>window.calls.filter(c=>c.method!=='externalBrowserStatus'));
+  await t.test('仅折叠无备注、非当前、未验证的视频号草稿，可展开且不删除记录',async()=>{
+    const draft={platform:'视频号',name:'视频号账号',status:'网页登录待确认',pendingLoginBackend:'external-chrome'};
+    await mount({accounts:[
+      {...draft,id:'1',active:true,name:'主账号',lastSync:1,status:'最近解析成功',pendingLoginBackend:undefined},
+      {...draft,id:'2'},{...draft,id:'3'},{...draft,id:'4',name:'保留的工作账号'},
+      {...draft,id:'5',platform:'小红书',name:'小红书账号'}
+    ]});
+    assert.equal(await page.locator('.account-row').count(),3);
+    await button('展开 2 条未完成的视频号记录').click();
+    assert.equal(await page.locator('.account-row').count(),5);
+    await button('收起 2 条未完成的视频号记录').click();
+    assert.deepEqual(await actions(),[]);
+  });
+  await t.test('离线官网标志对照，访客导航、作者头像和验证弹窗不得当作本人登录',async()=>{
+    const tab=await context.newPage();
+    const check=async(platform,host,body)=>{
+      await tab.route('**/*',r=>r.request().isNavigationRequest()?r.fulfill({contentType:'text/html',body:'<meta charset=utf-8>'+body}):r.fulfill({path:root+'assets/icon.png',contentType:'image/png'}));
+      await tab.goto('https://'+host+'/');
+      const state=await tab.evaluate(externalLoginState,platform);
+      await tab.unrouteAll();
+      return state.authenticated===true;
+    };
+    const xhs='<a class="bottom-channel" href="/user/profile/0123456789abcdef01234567">我</a>';
+    assert.ok(await check('小红书','www.xiaohongshu.com',xhs));
+    assert.ok(!await check('小红书','www.xiaohongshu.com',xhs+'<div class="login-modal">扫码</div>'));
+    assert.ok(!await check('小红书','www.xiaohongshu.com','<span>我</span>'));
+    const dy='<a href="/user/self"><span class="semi-avatar"><img src="/test.png"></span></a>';
+    assert.ok(await check('抖音','www.douyin.com',dy));
+    assert.ok(!await check('抖音','www.douyin.com',dy+'<button class="douyin_login_new_class">登录</button>'));
+    assert.ok(!await check('抖音','www.douyin.com','<a href="/user/self">我的</a><div data-e2e="user-avatar"><img src="/test.png"></div>'));
+    const yb='<div class="yb-nav__user">昵称<img src="https://avatar.yuanbao.tencent.com/test.png"></div>';
+    assert.ok(await check('视频号','yuanbao.tencent.com',yb));
+    assert.ok(!await check('视频号','yuanbao.tencent.com',yb.replace('昵称','登录')));
+    assert.ok(!await check('视频号','yuanbao.tencent.com',yb+'<div class="hyc-login__dialog">扫码</div>'));
+    await tab.close();
+  });
+  const chooseTab=name=>page.locator('.account-tabs').getByRole('button',{name,exact:true}).click();
+  const platformField=page.getByRole('dialog').getByRole('combobox');
+  const addFromEmpty=()=>page.locator('.account-list .empty').getByRole('button',{name:'添加账号'}).click();
+  for(const platform of ['B站','YouTube','视频号','抖音','小红书']){
+    await t.test(platform+' 空列表和页头均按当前平台添加，取消后不沿用上次的选择',async()=>{
+      await mount({accounts:[]});
+      await chooseTab(platform);
+      await addFromEmpty();
+      assert.equal(await platformField.inputValue(),platform);
+      const other=platform==='视频号'?'B站':'视频号';
+      await platformField.selectOption(other);
+      await button('取消').click();
+      await button('添加账号').first().click();
+      assert.equal(await platformField.inputValue(),platform);
+      await button('取消').click();
+      await chooseTab(other);
+      await addFromEmpty();
+      assert.equal(await platformField.inputValue(),other);
+      await button('取消').click();
+      await chooseTab(platform);
+      await addFromEmpty();
+      await button('添加并打开官方登录').click();
+      await page.waitForFunction(()=>window.calls.some(c=>c.method==='openExternalLogin'));
+      assert.deepEqual(await actions(),[{method:'addAccount',args:[platform,'']},{method:'openExternalLogin',args:['account-added']}]);
+      assert.equal(await page.locator('.account-row .platform').innerText(),platform);
+    });
+  }
+  await t.test('全部平台要求明确选择，手动切换平台后展示新账号和登录结果',async()=>{
+    await mount({accounts:[]});
+    await addFromEmpty();
+    assert.equal(await platformField.inputValue(),'');
+    assert.equal(await button('添加并打开官方登录').isDisabled(),true);
+    await button('取消').click();
+    await chooseTab('YouTube');
+    await addFromEmpty();
+    await platformField.selectOption('B站');
+    await page.evaluate(()=>window.openError='本次登录窗口未打开');
+    await button('添加并打开官方登录').click();
+    await page.getByRole('alert').getByText('本次登录窗口未打开').waitFor();
+    assert.match(await page.locator('.account-tabs .selected').innerText(),/B站/);
+    assert.deepEqual(await actions(),[{method:'addAccount',args:['B站','']},{method:'openExternalLogin',args:['account-added']}]);
+  });
+  await t.test('提交期间锁定所选平台，连续点击只创建一个账号',async()=>{
+    await mount({accounts:[]});
+    await chooseTab('YouTube');
+    await addFromEmpty();
+    await page.evaluate(()=>window.holdAdd=true);
+    await button('添加并打开官方登录').click();
+    assert.equal(await platformField.isDisabled(),true);
+    assert.equal(await button('正在添加…').isDisabled(),true);
+    await page.evaluate(()=>{window.holdAdd=false;window.releaseAdd();});
+    await page.waitForFunction(()=>window.calls.some(c=>c.method==='openExternalLogin'));
+    assert.deepEqual(await actions(),[{method:'addAccount',args:['YouTube','']},{method:'openExternalLogin',args:['account-added']}]);
+  });
   await t.test('YouTube 单独打开原生浏览器，焦点返回不触发检测，允许改用 Edge',async()=>{
     await mount({account:{platform:'YouTube'}});
     await page.locator('.account-tabs').getByRole('button',{name:/YouTube/}).click();

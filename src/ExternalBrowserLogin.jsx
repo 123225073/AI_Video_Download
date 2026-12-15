@@ -32,10 +32,25 @@ export function ExternalBrowserStatus({perform,accounts=[]}){
   </section>;
 }
 
-export function useAccountBrowserLogin(perform,notify){
+export function useAccountBrowserLogin(perform,notify,accounts){
   const [busy,setBusy]=useState(null),[errors,setErrors]=useState({}),[opened,setOpened]=useState(new Set());
   const pending=useRef(false),mounted=useRef(false),awaiting=useRef(new Map()),onReturn=useRef(null);
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  useEffect(()=>{
+    // The main process can finish an attempt while a different screen is open.
+    const live=new Map(accounts.map(a=>[a.id,a]));
+    for(const id of awaiting.current.keys()){
+      const a=live.get(id);
+      if(!a||a.status!=='登录中'&&a.status!=='会话待验证')awaiting.current.delete(id);
+    }
+    setOpened(old=>{
+      const keep=[...old].filter(id=>{
+        const a=live.get(id);
+        return a&&(a.pendingYoutubeBrowser||a.status==='登录中'||a.status==='会话待验证');
+      });
+      return keep.length===old.size?old:new Set(keep);
+    });
+  },[accounts]);
   useEffect(()=>{const check=()=>onReturn.current?.();window.addEventListener('focus',check);return()=>window.removeEventListener('focus',check);},[]);
   useEffect(()=>{const reset=()=>{awaiting.current.clear();if(mounted.current)setOpened(new Set());};window.addEventListener('fengsha-browser-mode-changed',reset);return()=>window.removeEventListener('fengsha-browser-mode-changed',reset);},[]);
   async function act(account,kind,fn){
@@ -57,12 +72,14 @@ export function useAccountBrowserLogin(perform,notify){
   }
   async function complete(account,automatic=false){
     return act(account,'complete',async()=>{
-      const result=await perform('completeAccount',account.id,...(automatic?[{automatic:true}]:[]));
+      const result=automatic
+        ? await perform('completeAccount',account.id,{automatic:true}).catch(()=>null)
+        : await perform('completeAccount',account.id);
       if(automatic&&!result?.verified)return result;
       if(!result?.saved)throw Error(result?.message||'尚未保存有效会话，请在官方页面完成登录后重试。');
       if(result.verified!==false){awaiting.current.delete(account.id);if(mounted.current)setOpened(old=>{const next=new Set(old);next.delete(account.id);return next;});}
       const message=result.message||(result.verified?'已在官方页面确认登录，平台会话过期时需重新登录。':'会话已保留，平台登录状态尚待确认；采集时会继续验证。');
-      notify(message);return result;
+      notify(message,result.verified===false);return result;
     });
   }
   onReturn.current=async()=>{if(pending.current)return;for(const account of awaiting.current.values()){if(!mounted.current)return;await complete(account,true);}};
@@ -99,9 +116,11 @@ export function AccountBrowserActions({account,login}){
       {login.errors[account.id]&&<p className="account-browser-error" role="alert">{login.errors[account.id]}</p>}
     </div>;
   }
+  const needsCheck=account.pendingLoginBackend==='external-chrome'&&!completing;
   return <div className="account-browser-actions">
-    <button className="button primary" disabled={pending} onClick={()=>completing?login.complete(account):login.open(account)}>{ownBusy?<LoaderCircle className="spin" size={16}/>:completing?<Check size={16}/>:<ExternalLink size={16}/>} {ownBusy==='complete'?'正在检测登录…':ownBusy==='open'?`正在打开${browser}…`:ownBusy==='embedded'?'正在打开内置窗口…':completing?'完成登录并检测':account.lastSync?(managed?'重新登录':'Chrome 重新登录'):(managed?'官方网页登录':'Chrome 官方登录')}</button>
-    {completing&&<button className="text-button" disabled={pending} onClick={()=>login.open(account)}>重新显示 Chrome 登录页</button>}
+    <button className="button primary" disabled={pending} onClick={()=>completing?login.complete(account):login.open(account)}>{ownBusy?<LoaderCircle className="spin" size={16}/>:completing?<Check size={16}/>:<ExternalLink size={16}/>} {ownBusy==='complete'?'正在检测登录…':ownBusy==='open'?`正在打开${browser}…`:ownBusy==='embedded'?'正在打开内置窗口…':completing?'完成登录并检测':needsCheck?'检测登录':account.lastSync?(managed?'重新登录':'Chrome 重新登录'):(managed?'官方网页登录':'Chrome 官方登录')}</button>
+    {completing&&<button className="text-button" disabled={pending} onClick={()=>login.open(account)}>重新显示登录页</button>}
+    {!completing&&!account.pendingLoginBackend&&account.loginBackend==='external-chrome'&&<button className="text-button" disabled={pending} onClick={()=>login.complete(account)}>检测登录</button>}
     {account.loginBackend==='external-chrome'&&<span className="account-login-backend">使用 Chrome 会话</span>}
     {account.platform==='视频号'&&<span className="account-login-backend">视频号网页登录</span>}
     {login.errors[account.id]&&<p className="account-browser-error" role="alert">{login.errors[account.id]}</p>}

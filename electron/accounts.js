@@ -9,6 +9,8 @@ import {externalApiSpec,externalPageFetch,abortableApi} from './external-account
 
 const websites = { '视频号': 'https://yuanbao.tencent.com/', '抖音': 'https://www.douyin.com/', '小红书': 'https://www.xiaohongshu.com/', 'B站': 'https://www.bilibili.com/', 'YouTube': 'https://www.youtube.com/' };
 export class AccountManager {
+  loginWatches = new Map();
+  loginChecks = new Map();
   constructor(store, directory, changed,options={}) { this.store = store; this.directory = directory; this.changed = changed; this.windows = new Map(); this.sessions = new Map(); this.timers = new Map(); this.writes = new Map();this.externalBrowser=options.externalBrowser;this.youtubeLogin=options.youtubeLogin;this.preferExternalBrowsing=options.preferExternalBrowsing===true;this.externalTabs=new Map();this.externalOpening=new Map(); }
   browserFor(platform,id){
     if(platform==='YouTube'&&this.youtubeLogin){
@@ -32,7 +34,7 @@ export class AccountManager {
   async changeExternalBrowserMode(mode){
     if(!this.externalBrowser?.setMode)throw Error('当前浏览器配置不支持切换');
     const previousMode=this.externalBrowser.mode||'legacy';if(mode===previousMode)return this.externalStatus();
-    const status=await this.externalBrowser.setMode(mode);this.externalTabs.clear();
+    const status=await this.externalBrowser.setMode(mode);this.stopLoginWatches();this.externalTabs.clear();
     for(const a of this.store.list('account')){
       if(a.platform==='YouTube'&&a.youtubeBrowser)continue;
       if(a.loginBackend==='external-chrome'){
@@ -61,8 +63,56 @@ export class AccountManager {
     if(!tab||tab.closed){tab=await this.externalBrowser.open(websites[a.platform],{platform:a.platform});this.externalTabs.set(id,tab);}
     const managed=this.externalBrowser.mode==='managed',label=managed?'专用浏览器':'Chrome';
     await tab.show();if((this.externalBrowser.mode||'legacy')!==mode||tab.closed||this.externalTabs.get(id)!==tab)throw Error('浏览器会话已变化，请重新打开登录页');
-    this.save({...this.account(id),pendingLoginBackend:'external-chrome',pendingBrowserMode:mode,status:'登录中',message:`请在本工具打开的${label}标签中完成登录，返回软件后自动检测。多个账号备注共用当前浏览器登录身份，不能隔离。`});
-    return {opened:true,browser:label,message:`已打开${label}官方页，请完成登录后返回软件自动检测。多个账号备注共用当前浏览器登录身份，不能隔离；不会拷贝浏览器凭据。`};
+    this.save({...this.account(id),pendingLoginBackend:'external-chrome',pendingBrowserMode:mode,status:'登录中',message:'正在自动检测，请保留官网页面，直到软件确认登录。'});
+    this.watchLogin(id,tab);
+    return {opened:true,browser:label,message:`已打开${a.platform==='视频号'?'腾讯元宝':a.platform}，正在自动检测。多个账号备注共用同一浏览器登录身份。`};
+  }
+  stopLoginWatch(id){
+    this.loginWatches.get(id)?.stop();
+    this.loginChecks.delete(id);
+  }
+  stopLoginWatches(){
+    for(const id of this.loginWatches.keys())this.stopLoginWatch(id);
+    this.loginChecks.clear();
+  }
+  // The login tab outlives the account screen. Poll only that tab, never create
+  // another one on focus or on close, and never attach to Google sign-in.
+  watchLogin(id,tab){
+    this.stopLoginWatch(id);
+    const platform=this.account(id).platform;
+    if(platform==='YouTube')return;
+    for(const watch of this.loginWatches.values()){
+      if(watch.platform===platform)watch.finish('同平台已打开另一次登录，请手动检测此记录。');
+    }
+    const deadline=Date.now()+120000;
+    let timer;
+    const current=()=>this.loginWatches.get(id)===watch;
+    const stop=()=>{
+      clearTimeout(timer);
+      tab.removeListener?.('closed',closed);
+      this.loginWatches.delete(id);
+    };
+    const finish=message=>{
+      if(!current())return;
+      this.stopLoginWatch(id);
+      const account=this.store.get('account',id);
+      if(account?.pendingLoginBackend==='external-chrome')this.save({...account,status:'网页登录待确认',message});
+    };
+    const closed=()=>finish('官网页面已关闭，尚未确认本次登录。请点击「检测登录」重新核对。');
+    const watch={platform,stop,finish};
+    const check=async()=>{
+      if(!current())return;
+      if(tab.closed)return closed();
+      if(Date.now()>=deadline)return finish('暂未确认登录，请在官网完成验证后点击「检测登录」。');
+      try{await this.completeExternal(id,{automatic:true});}catch{
+        // Redirects and document replacements can interrupt a single check.
+      }
+      if(current())schedule(platform==='B站'?5500:2000);
+    };
+    function schedule(ms){timer=setTimeout(check,ms);timer.unref?.();}
+    this.loginWatches.set(id,watch);
+    tab.once?.('closed',closed);
+    schedule(950);
   }
   cancelYoutubeLogin(id){
     const a=this.account(id);
@@ -90,9 +140,18 @@ export class AccountManager {
     return {saved:true,verified:true,message};
   }
   async completeExternal(id,{automatic=false}={}){
+    const pending=this.loginChecks.get(id);
+    if(pending)return pending;
+    const check=this.checkExternal(id,automatic);
+    this.loginChecks.set(id,check);
+    try{return await check;}finally{if(this.loginChecks.get(id)===check)this.loginChecks.delete(id);}
+  }
+  async checkExternal(id,automatic){
     const a=this.account(id);if(!this.externalBrowser)throw Error('本机 Chrome 连接尚未配置');let tab=this.externalTabs.get(id);
     const mode=this.externalBrowser.mode||'legacy';
-    if(automatic&&(!tab||tab.closed))return {saved:false,verified:false};
+    const watch=this.loginWatches.get(id);
+    if(automatic&&(!tab||tab.closed||a.pendingLoginBackend!=='external-chrome'))return {saved:false,verified:false};
+    if(a.pendingBrowserMode&&a.pendingLoginBackend&&a.pendingBrowserMode!==mode)throw Error('浏览器已切换，请重新打开官方登录页');
     if(!tab||tab.closed){tab=await this.externalBrowser.open(websites[a.platform],{platform:a.platform});this.externalTabs.set(id,tab);}
     let state;
     if(a.platform==='B站'){
@@ -101,14 +160,18 @@ export class AccountManager {
       let data;if(response?.status===200&&typeof response.text==='string'&&Buffer.byteLength(response.text)<=spec.maxBytes){try{data=JSON.parse(response.text);}catch{}}
       state={authenticated:data?.code===0&&data.data?.isLogin===true,message:'Chrome 已接入，但 B站官网接口尚未确认登录；请在本工具打开的 B站官网标签中完成登录后重新检测。'};
     }else state=await tab.evaluate(`(${externalLoginState.toString()})(${JSON.stringify(a.platform)})`);
-    if((this.externalBrowser.mode||'legacy')!==mode||tab.closed||this.externalTabs.get(id)!==tab)throw Error('浏览器会话已变化，请重新检测登录');
+    const latest=this.account(id);
+    if((this.externalBrowser.mode||'legacy')!==mode||tab.closed||this.externalTabs.get(id)!==tab||this.loginWatches.get(id)!==watch||
+       latest.pendingLoginBackend!==a.pendingLoginBackend||latest.loginBackend!==a.loginBackend||latest.lastSync!==a.lastSync)throw Error('浏览器会话已变化，请重新检测登录');
     const verified=state.authenticated===true;
     if(automatic&&!verified)return {saved:false,verified:false};
-    const message=verified?'已在 Chrome 官方页面确认登录，后续网页采集使用同一浏览器会话。':state.message||'Chrome 已接入，平台登录尚待实际使用验证。';
+    const message=verified?(a.platform==='视频号'?'腾讯元宝已登录，可用于视频号分享链接解析。电脑微信需单独连接。':a.platform+' 网页登录已确认，后续采集将复用此浏览器。'):state.message||'官网暂未确认登录，请完成验证后再检测。';
     if(verified){
+      this.stopLoginWatch(id);
       const internalSession=a.loginBackend!=='external-chrome'&&a.lastSync?{lastSync:a.lastSync,lastVerified:a.lastVerified,status:'会话已保存',message:'原有内置下载会话保留'}:a.internalSession;
-      this.save({...a,loginBackend:'external-chrome',externalBrowserMode:this.externalBrowser.mode||'legacy',pendingLoginBackend:undefined,pendingBrowserMode:undefined,internalSession,status:this.externalBrowser.mode==='managed'?'网页登录已确认':'Chrome 登录已确认',lastSync:Date.now(),lastVerified:Date.now(),message});
-    }else this.save({...a,pendingLoginBackend:'external-chrome',status:'Chrome 登录待确认',...(a.loginBackend==='external-chrome'?{lastSync:null,lastVerified:null}:{}),message});
+      const now=Date.now();
+      this.save({...latest,loginBackend:'external-chrome',externalBrowserMode:mode,pendingLoginBackend:undefined,pendingBrowserMode:undefined,internalSession,status:mode==='managed'?'网页登录已确认':'Chrome 登录已确认',lastSync:now,lastVerified:now,webVerifiedAt:now,message});
+    }else this.save({...latest,pendingLoginBackend:'external-chrome',pendingBrowserMode:mode,status:'网页登录待确认',...(state.authenticated===false&&a.loginBackend==='external-chrome'?{lastSync:null,lastVerified:null}:{}),message});
     return {saved:true,verified,message};
   }
   list() { return this.store.list('account').map(a => ({ ...a,...(this.externalBrowser?.mode?{browserMode:this.externalBrowser.mode}:{}), active: this.store.get('active-account', a.platform)?.id === a.id })); }
@@ -147,7 +210,12 @@ export class AccountManager {
   save(a) { this.store.put('account', a.id, a); this.store.flush(); this.changed(); return a; }
   add(platform, name) {
     if (!platforms.includes(platform)) throw new Error('请选择有效的平台');
-    const a = { id: randomUUID(), platform, name: String(name || `${platform}账号`).trim().slice(0, 40), status: '未登录', createdAt: Date.now(), lastSync: null };
+    const remark=String(name||'').trim();
+    if(!remark&&platform!=='YouTube'){
+      const draft=this.store.list('account').find(a=>a.platform===platform&&a.name===platform+'账号'&&!a.lastSync&&!a.lastVerified&&!a.loginBackend&&!a.internalSession&&!a.webVerifiedAt&&a.status!=='需要重新登录');
+      if(draft){if(!this.active(platform))this.select(draft.id);return draft;}
+    }
+    const a = { id: randomUUID(), platform, name: (remark || `${platform}账号`).slice(0, 40), status: '未登录', createdAt: Date.now(), lastSync: null };
     this.save(a);
     if (!this.active(platform)) this.select(a.id);
     return a;
@@ -182,6 +250,8 @@ export class AccountManager {
     for (const a of this.store.list('account')) {
       if (a.platform==='YouTube'&&this.youtubeLogin&&a.pendingLoginBackend==='external-chrome'&&!a.pendingYoutubeBrowser) {
         this.save({...a,pendingLoginBackend:undefined,pendingBrowserMode:undefined,status:a.lastSync?'会话待检测':'未登录',message:'请重新打开独立浏览器完成 YouTube 登录。'});
+      } else if (a.pendingLoginBackend==='external-chrome'&&['登录中','Chrome 登录待确认','未登录'].includes(a.status)) {
+        this.save({...a,status:'网页登录待确认',message:'上次网页登录尚未确认，可点击「检测登录」核对。'});
       } else if (a.status === '登录中') this.save({ ...a, status: a.lastSync ? '会话已保存' : '未登录' });
     }
     for (const a of this.list().filter(a => (a.loginBackend==='external-chrome'?a.internalSession?.lastSync:a.lastSync))) {
@@ -205,6 +275,7 @@ export class AccountManager {
   async importCookies(id, file) {
     const a = this.account(id); if (a.pendingYoutubeBrowser) throw Error('请先完成或取消本次 YouTube 登录。'); if (fs.statSync(file).size > 1024 * 1024) throw new Error('Cookie 文件过大，请仅导出选定平台');
     const cookies = parseCookieFile(fs.readFileSync(file, 'utf8'), a.platform); const s = this.getSession(id);
+    this.stopLoginWatch(id);
     for (const c of cookies) await s.cookies.set(cookieDetails(c));
     if(a.loginBackend==='external-chrome'||a.pendingLoginBackend==='external-chrome')this.save({...a,youtubeBrowser:undefined,loginBackend:'embedded',pendingLoginBackend:undefined,lastSync:a.internalSession?.lastSync||null,lastVerified:a.internalSession?.lastVerified||null});
     await this.complete(id); return { imported: cookies.length };
@@ -212,6 +283,7 @@ export class AccountManager {
   async login(id) {
     let a = this.account(id);
     if(a.platform==='YouTube'&&this.youtubeLogin)return this.openExternalLogin(id);
+    this.stopLoginWatch(id);
     if(a.loginBackend==='external-chrome'||a.pendingLoginBackend==='external-chrome'){
       a={...a,loginBackend:'embedded',pendingLoginBackend:undefined,...(a.loginBackend==='external-chrome'?{lastSync:a.internalSession?.lastSync||null,lastVerified:a.internalSession?.lastVerified||null}:{})};this.save(a);
     }
@@ -288,6 +360,7 @@ export class AccountManager {
     this.markDownload(platform,id,{status:'最近解析成功',lastVerified:Date.now(),message},binding);
   }
   async logout(id) {
+    this.stopLoginWatch(id);
     this.cancelYoutubeLogin(id);
     const a = this.account(id);
     const tab=this.externalTabs.get(id);if(tab&&!tab.closed)await tab.close();this.externalTabs.delete(id);

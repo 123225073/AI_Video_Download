@@ -504,6 +504,7 @@ else {
     if (exitWaitingForSave) return finishExit();
     if (closing || quitting || !canSaveBeforeExit()) return;
     closing = true;
+    accounts.stopLoginWatches();
     parseController?.abort();
     clearTimeout(changedTimer);
     clearInterval(agentIdleTimer);

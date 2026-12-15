@@ -1152,6 +1152,9 @@
 .external-browser-mode .hint { margin: 0; flex: 1; min-width: 240px; }
 
 .account-layout { grid-template-columns: minmax(0, 1fr) 268px; gap: 18px; }
+.account-drafts { display: block; margin: 0 0 14px; font-size: 13px; }
+.account-row .account-info p { white-space: normal; line-height: 1.6; }
+.account-row .account-info p > span:last-child { white-space: normal; overflow: visible; text-overflow: clip; }
 .youtube-login-notice { display:flex; gap:13px; padding:17px 19px; margin-bottom:16px; align-items:flex-start; }
 .youtube-login-notice > svg { flex-shrink:0; color:var(--accent, #087d72); }
 .youtube-login-notice h2 { font-size:15px; color:var(--ink); margin:0 0 5px; }
