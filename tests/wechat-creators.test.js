@@ -25,6 +25,16 @@ test('缺少稳定作者ID或身份待确认时拒绝读取，不连接、不清
   assert.equal(requests, 0); assert.equal(connections, 0); store.close();
 });
 
+test('批量读取保留本次微信连接失败的具体原因，不用缺少 ID 覆盖', async t => {
+  const store = await Store.open(path.resolve('output/unit-collector', randomUUID()), {}), engine = new Engine('', null, null);
+  t.after(()=>store.close());
+  engine.parse = async () => ({items:[{author:'测试作者'}]});
+  const creators = new Creators(store,engine,null,()=>{},new WeChatCreators(store,engine));
+  creators.connection={withConnection:async()=>{throw new Error('微信组件准备超时，请重试');}};
+  const r=await creators.identify('https://weixin.qq.com/sph/original');
+  assert.equal(r.creator.identityStatus,'pending');
+  await assert.rejects(creators.page(r.id,{limit:4},true),/微信组件准备超时/);
+});
 test('只有头像昵称时保留资料并明确身份待确认，不按同名作者读取', async () => {
   const store = await Store.open(path.resolve('output/unit-collector', randomUUID()), {}), engine = new Engine('', null, null);
   engine.parse = async () => ({ items: [{ author: '同名作者', creatorAvatar: 'https://images.example/avatar' }] });
@@ -97,7 +107,10 @@ test('视频号原链接确认作者，55条跨页缓冲无丢失；保留封面
   const objects = Array.from({ length: 55 }, (_, i) => ({ id: `12345678901234567${String(i).padStart(2, '0')}`, contact: { username }, objectDesc: { mediaType: 4, description: `视频${i}`, media: [{ thumbUrl: `https://images.example/${i}`, videoPlayLen: 55 }] }, createtime: 1790712000 }));
   const connector = new WeChatCreators(store, engine, async url => { const u = new URL(url); calls.push(u.pathname); if (u.pathname.endsWith('feed/profile')) return wrap({ object: { contact: { username, nickname: '原作者', headUrl: 'https://images.example/avatar' } } }); if (u.pathname.endsWith('feed/list')) return wrap({ object: objects, contact: { username, nickname: '原作者' }, feedsCount: 55, continueFlag: 0, lastBuffer: '' }); return wrap({ feedH5Url: `https://weixin.qq.com/sph/${u.searchParams.get('oid')}` }); }); connector.save({ enabled: true });
   engine.parse = async () => ({ items: [{ author: '原作者', creatorId: username, creatorAvatar: 'https://images.example/avatar' }] }); const creators = new Creators(store, engine, null, () => {}, connector); const identified = await creators.identify('https://weixin.qq.com/sph/original'); assert.equal(identified.creator.supported, true); const first = await creators.page(identified.id, { limit: 50 }, true); assert.equal(first.items.length, 50); assert.equal(first.complete, false); assert.equal(first.total, 55); assert.equal(first.collectorPending.length, 5); assert.ok(first.items[0].thumbnail); assert.ok(first.items[0].publishedAt);
-  const next = await creators.page(identified.id, {}, false, true); assert.equal(next.items.length, 55); assert.equal(next.complete, true); assert.equal(new Set(next.items.map(x => x.sourceId)).size, 55); assert.equal(calls.filter(p => p.endsWith('feed/list')).length, 1); await creators.close(); store.close();
+  creators.connection={withConnection:async()=>assert.fail('已核验并缓冲的尾页不应要求重新连接微信')};
+  const next = await creators.page(identified.id, {}, false, true); assert.equal(next.items.length, 55); assert.equal(next.complete, true); assert.equal(new Set(next.items.map(x => x.sourceId)).size, 55); assert.equal(calls.filter(p => p.endsWith('feed/list')).length, 1);
+  await assert.rejects(creators.page(identified.id,{limit:50},true),/重新连接微信/);
+  await creators.close(); store.close();
 });
 test('视频号服务缺失可解释恢复；串作者、缺分页与重复游标不冒充完整列表', async () => {
   const store = await Store.open(path.resolve('output/unit-collector', randomUUID()), {}), engine = new Engine('', null, null), connector = new WeChatCreators(store, engine); connector.save({ enabled: true }); connector.fetch = async () => wrap({ object: { contact: { username: 'other@finder' } } }); await assert.rejects(connector.identify('https://weixin.qq.com/sph/video', { creatorId: username }), /不一致/);

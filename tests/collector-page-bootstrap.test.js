@@ -8,6 +8,79 @@ function fixture(options={}){
  connection.prepare=async()=>{connection.certificate={name:'Fengsha-WeChat-unit',fingerprint:'unit',file:'fixture'};};connection.online=async()=>online;connection.adapterReady=async()=>{events.push('adapter-ready');return true;};connection.api=async()=>({});connection.stopProxy=async()=>events.push('stop-proxy');
  return {connection,store,events,states,get applied(){return applied;},setOnline(value){online=value;}};
 }
+test('识别到新版只读页面后不操作工具栏、不重复打开微信、超时退出有真实结果',async()=>{
+ const x=fixture({waitMs:80,windowHelper:{inspect:async()=>({ok:true,status:'liteapp',matched:0}),refresh:()=>assert.fail('不允许刷新新版工具栏')},openPage:()=>assert.fail('不重复打开')});
+ await assert.rejects(x.connection.withConnection(undefined,async()=>assert.fail('不应报告已接通'),['creatorFeeds']),e=>/完整采集/.test(e.message)&&!/继续等待/.test(e.message));
+ assert.ok(x.states.some(s=>s.pageDetection==='liteapp'));assert.ok(x.events.includes('restore'));assert.equal(x.applied,false);
+});
+test('有原视频的桌面任务遇到新版微信立即归还连接，常规任务仍等待完整采集',async()=>{
+ const x=fixture({waitMs:750,windowHelper:{inspect:async()=>({ok:true,status:'liteapp',matched:0})}});
+ await assert.rejects(x.connection.withConnection(null,async()=>assert.fail('未取得完整连接'),['detail'],{allowProfile:true}),e=>e.code==='WECHAT_LITEAPP_PROFILE');
+ assert.equal(x.connection.state.phase,'idle');assert.equal(x.applied,false);
+ assert.equal(x.events.filter(e=>e==='restore').length,1);
+});
+test('长等待后闲置 HTTP 连接被回收，仅重试失败的本机停止请求',async()=>{
+ const x=fixture();let config=0,stop=0;const c=x.connection;
+ c.api=async route=>{if(route==='/api/proxy/config')config++;else if(route==='/api/service/stop'){if(stop++===0)throw Object.assign(Error('fetch failed'),{cause:{code:'UND_ERR_SOCKET'}});}else assert.fail(route);};
+ c.verifyReleased=async()=>true;
+ await CollectorConnection.prototype.stopProxy.call(c);
+ assert.equal(config,1);assert.equal(stop,2);
+});
+test('磁盘命中 libpag 时仍尝试接入已打开的官方窗口，不要求先退出微信',async()=>{
+ let refreshes=0;
+ const x=fixture({waitMs:350,prepareLiteAppCache:async()=>({status:'needs-wechat-restart'}),
+   windowHelper:{inspect:async()=>({ok:true,status:'found',matched:1}),refresh:async()=>{
+     refreshes++;x.setOnline(true);return {ok:true,status:'invoked',matched:1,refreshAttempted:true,refreshed:true};
+   }}});
+ await x.connection.withConnection(undefined,async()=>x.events.push('collect'),['detail']);
+ assert.equal(refreshes,1);assert.ok(x.events.includes('collect'));assert.ok(x.events.includes('restore'));
+ assert.ok(!x.states.some(s=>/存有旧版|1 秒内/.test(s.label)));
+});
+test('自动打开后出现新窗口即接入，不能因缓存标记跳过打开',async()=>{
+ let opened=0;
+ const x=fixture({waitMs:300,prepareLiteAppCache:async()=>({status:'needs-wechat-restart'}),
+   windowHelper:{inspect:async()=>({ok:true,status:'not-found',matched:0})}});
+ x.connection.openPage=async()=>{opened++;x.setOnline(true);};
+ await x.connection.withConnection(undefined,async()=>x.events.push('collect'),['creatorFeeds']);
+ assert.equal(opened,1);assert.ok(x.events.includes('adapter-ready'));assert.ok(x.events.includes('restore'));
+});
+test('内嵌页不能核验地址时不触发盲操作，用户重开可核验窗口后再次检测',async()=>{
+ let checks=0,refreshes=0;
+ const x=fixture({waitMs:3600,windowHelper:{inspect:async()=>++checks===1
+   ?{ok:true,status:'unsupported-document-url',matched:0,candidateDocuments:2}:{ok:true,status:'found',matched:1},
+   refresh:async()=>{refreshes++;x.setOnline(true);return {ok:true,status:'invoked',matched:1,refreshAttempted:true,refreshed:true};}}});
+ x.connection.openPage=async()=>assert.fail('不应强制打开未核验的页面');
+ await x.connection.withConnection(undefined,async()=>x.events.push('collect'),['creatorFeeds']);
+ assert.equal(checks,2);assert.equal(refreshes,1);assert.ok(x.events.includes('restore'));
+});
+test('页面短暂在线又断开，断开后能继续检测当前缓存，释放后只续期一次',async()=>{
+ const seen=[];
+ const x=fixture({waitMs:4200,prepareLiteAppCache:async({previous})=>{
+   seen.push(previous?.status||'initial');
+   if(!previous){x.setOnline(true);return {status:'in-use'};}
+   if(previous.status==='in-use')return {status:'releasing'};
+   x.setOnline(true);return {status:'cleaned'};
+ }});
+ let probes=0;
+ x.connection.adapterReady=async()=>{if(++probes===1){x.setOnline(false);return false;}return true;};
+ await x.connection.withConnection(undefined,async()=>x.events.push('verified'),['creatorFeeds']);
+ assert.deepEqual(seen,['initial','in-use','releasing']);
+ const releasing=x.states.find(s=>s.liteAppCacheStatus==='releasing');
+ const cleaned=x.states.filter(s=>s.liteAppCacheStatus==='cleaned');
+ assert.ok(releasing&&cleaned.length>0);
+ assert.ok(cleaned[0].waitingUntil>releasing.waitingUntil);
+ assert.equal(new Set(cleaned.map(s=>s.waitingUntil)).size,1);
+ assert.equal(x.events.filter(s=>s==='verified').length,1);
+});
+test('准备超时后解除忙碌状态，显示可重试原因并允许下一次识别',async()=>{
+ const x=fixture(), c=x.connection;
+ delete c.prepare;
+ c.prepareComponent=async()=>{c.update('preparing','正在准备');throw new DOMException('The operation was aborted due to timeout','TimeoutError');};
+ await assert.rejects(c.prepare(),/准备.*超时/);
+ assert.equal(c.status().phase,'idle');assert.match(c.status().label,/超时/);assert.equal(c.status().activeTasks,0);
+ c.prepareComponent=async()=>{c.update('prepared','准备好');return c.status();};
+ assert.equal((await c.prepare()).phase,'prepared');
+});
 test('已打开的视频号在已核验租约内自动检测刷新一次，online与适配都成功才执行任务',async()=>{
  const x=fixture({windowHelper:{inspect:async()=>{assert.ok(x.applied);assert.ok(fs.existsSync(x.connection.leaseFile));x.events.push('window-inspect');return {ok:true,status:'found',matched:1};},refresh:async()=>{assert.ok(x.applied);x.events.push('window-refresh');x.setOnline(true);return {ok:true,status:'invoked',matched:1,refreshAttempted:true,refreshed:true};}}});
  let opened=0;x.connection.openPage=async()=>opened++;

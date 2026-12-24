@@ -37,6 +37,16 @@ try{
   browser=new ExternalBrowser({managed,connectTimeoutMs:10000});await browser.connect();
   const connection=browser.connection;await browser.connect();assert.equal(browser.connection,connection);assert.equal((await browser.status()).requiresApproval,false);
   result.cases.push('fresh profile starts automatically and repeated opens reuse one connection without default-profile permission');
+  // Exercise first-launch target creation without navigating to a remote site.
+  for(let i=0;i<2;i++){
+    const tab=await browser.open('https://channels.weixin.qq.com/',{platform:'视频号',hidden:true,navigate:false});
+    try{
+      assert.equal(tab.hidden,true);
+      const {frameTree}=await tab.send('Page.getFrameTree');
+      assert.equal(frameTree.frame.url,'about:blank');
+    }finally{await tab.close();}
+  }
+  result.cases.push('two isolated hidden WeChat targets open and close before the first normal tab');
   const first=await localTarget();
   await connection.send('Runtime.evaluate',{expression:'localStorage.setItem("fengsha-synthetic","persistent-fixture"); document.title',returnByValue:true},first.sessionId);
   await delay(1000);await stopOwned();

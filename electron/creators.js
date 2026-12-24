@@ -1,11 +1,13 @@
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { reusableMediaSize } from './queue.js';
 import { randomUUID } from 'node:crypto';
 import { command } from './engine.js';
-import { platformOf, validSource, classifyError, safeLog } from './core.js';
+import { platformOf, validSource, classifyError, safeLog, linksFromText } from './core.js';
 import { thumbnailUrl } from './thumbnail.js';
 import { creatorLoginPrompt, creatorLoginError } from './creator-login.js';
 import { wechatCreatorId, requireWechatIdentity } from './wechat-creators.js';
+import { matchShare, profileHint, profileView, relinkProfile } from './wechat-profile.js';
 
 export const missingBiliMetadata = item => item.available !== false && (!item.title || item.title === '待获取标题' || !thumbnailUrl(item.thumbnail) || !item.duration || !item.publishedAt);
 
@@ -97,11 +99,129 @@ export class Creators {
     args.push('--dump-single-json', '--skip-download', '--flat-playlist', '--playlist-start', String(start), '--playlist-end', String(start + count - 1), '--', url);
     return JSON.parse(await command(path.join(this.engine.bin, 'yt-dlp.exe'), args, { signal, timeout: 120000 }));
   }
-  async identify(source) {
+  async desktopWechatView(item,signal,fromHandoff=false) {
+    const helper=this.connection?.windowHelper;
+    if(!helper?.profile || !item?.author || item.author==='未知作者' || !this.wechatCreators.config().automatic) return null;
+    try {
+      // A transport may still report an old page as online long after the
+      // creator API stopped responding. Prefer a working full collector.
+      if(!fromHandoff && await this.connection.online()){
+        const required=wechatCreatorId(item.creatorId)&&item.identityStatus!=='pending'?['creatorFeeds']:['detail','creatorFeeds'];
+        if(!this.connection.adapterReady||await this.connection.adapterReady(signal,2000,required))return null;
+      }
+      signal.throwIfAborted();
+      const raw=await helper.profile(item.author,signal);
+      signal.throwIfAborted();
+      const view=profileView(raw,item);
+      if(view.status!=='unavailable')return view;
+      if(fromHandoff||raw?.ok&&raw.status==='liteapp')return {...view,status:'waiting'};
+      const page=await helper.inspect(signal);
+      signal.throwIfAborted();
+      if(page?.ok && page.status==='liteapp')return {...view,status:'waiting'};
+    } catch(error) {if(signal.aborted)throw error;}
+    return null;
+  }
+  async readWechatView(id,{select=false,connect=false,shares='',automatic=false,more=false,restore=false}={}) {
+    const record=this.store.get('creator',id);
+    if(record?.creator?.platform!=='视频号'||!record.wechatView||!record.wechatSeed) throw Error('请重新识别视频号原链接');
+    if(record.creator.supported&&!(restore===true&&record.previewCreator&&!record.items.length&&!record.scanned&&!record.collectorPending?.length))throw Error('已保留完整采集结果，请重新识别视频号原链接');
+    return this.exclusive(async signal=>{
+      const checkAccount=()=>{
+        if((this.engine.accounts?.active('视频号')?.id||null)!==record.creator.accountId)throw Error('视频号账号发生变化，请重新识别原链接');
+      };
+      const save=next=>{signal.throwIfAborted();checkAccount();this.store.put('creator',id,next);this.store.flush();return next;};
+      checkAccount();
+      if(restore===true){
+        if(!record.creator.supported||record.previewCreator?.accountId!==record.creator.accountId)throw Error('请重新识别视频号原链接');
+        const {previewCreator,...base}=record;
+        return save({...base,status:'wechat-preview',creator:previewCreator,total:null,message:null,complete:false});
+      }
+      if(more===true){
+        const helper=this.connection?.windowHelper;
+        const initial=record.wechatView;
+        if(!helper?.nextProfile||!initial.creatorId||!initial.cards.length||automatic)throw Error('请先核对并读取微信中的博主主页');
+        let result=record,note='已读取本批作品，可继续读取更多。',catchingUp=0;
+        // Each request addresses one verified profile and at most six page
+        // advances. Save progress before scrolling again, including on stop.
+        for(let n=0;n<6&&result.wechatView.cards.length<500;n++){
+          signal.throwIfAborted();checkAccount();
+          const head=result.wechatView;
+          this.active.label='正在读取微信主页 · 已获取 '+head.cards.length+' 条';this.changed();
+          const step=await helper.nextProfile(head.name,head.creatorId,signal);
+          signal.throwIfAborted();checkAccount();
+          if(!step.ok||step.status!=='scrolled'){
+            note=step.status==='changed'?'微信主页已变化，已停止翻页并保留原清单。':'微信无法翻页，请保持作者主页可见，在微信下滑后点「更新清单」。';
+            break;
+          }
+          let next;
+          for(const pause of [600,1100]){
+            await delay(pause,undefined,{signal});checkAccount();
+            const raw=await helper.profile(head.name,signal);
+            signal.throwIfAborted();
+            next=profileView(raw,record.wechatSeed,head);
+            if(next.status==='mismatch'||next.status==='ambiguous'||next.cards.length>head.cards.length)break;
+          }
+          if(next.cards.length<=head.cards.length){
+            // A reopened profile starts at its first page again. When the
+            // same account is making progress, scroll past saved pages
+            // without replacing the longer snapshot with a shorter one.
+            const count=next.cards.length||next.count||0;
+            if(next.creatorId===head.creatorId&&count>catchingUp&&
+                (count<head.cards.length||catchingUp>0&&count===head.cards.length)){
+              catchingUp=count;
+              note='正在追上上次的读取位置，已保留原清单。可继续读取更多。';
+              continue;
+            }
+            note=next.status==='mismatch'||next.status==='ambiguous'?profileHint(next.status,head.name):'微信暂未加载更多作品，已保留清单。可稍后继续读取。';
+            break;
+          }
+          catchingUp=0;note='已读取本批作品，可继续读取更多。';
+          result=save({...result,wechatView:next,creator:{...result.creator,reason:profileHint(next.status,head.name)}});
+        }
+        return {...result,viewNote:result.wechatView.cards.length>=500?'已达到本次主页预览上限 500 条。':note};
+      }
+      if(connect===true) {
+        const profileId=record.wechatView.cards.length?record.wechatView.creatorId:null;
+        const resolve=()=>profileId
+          ? this.wechatCreators.identifyProfile({platform:'视频号',id:profileId},signal)
+          : this.wechatCreators.identify(record.source,record.wechatSeed,signal);
+        const author=await this.connection.withConnection(signal,resolve,[profileId?'creatorFeeds':'detail']);
+        requireWechatIdentity(author);
+        if(profileId&&author.id!==profileId)throw Error('返回的博主与所选主页不同，已保留原清单');
+        return save({...record,status:'identified',previewCreator:record.creator,total:author.total??null,creator:{...author,accountId:record.creator.accountId,needsCollector:false}});
+      }
+      if(shares){
+        if(typeof shares!=='string'||shares.length>32768||!record.wechatView.cards.length)throw Error('请先读取微信主页，再补充分享链接');
+        const urls=linksFromText(shares);
+        if(!urls.length||urls.length>30||urls.some(url=>!/^https:\/\/weixin\.qq\.com\/sph\/[a-zA-Z0-9_-]{1,100}\/?(?:[?#].*)?$/.test(url)))throw Error('每次请提供 1 至 30 条视频号分享链接');
+        const view=record.wechatView,links=[...view.links],positions=[...view.positions];let failed=0;
+        for(const url of urls) {
+          signal.throwIfAborted();checkAccount();
+          if(links.some(link=>link.url===url)){failed++;continue;}
+          let item;
+          try{item=(await this.engine.parse(url,{limit:1,allowCollector:false,signal})).items[0];}
+          catch(error){if(signal.aborted)throw error;failed++;continue;}
+          const index=matchShare(view,item);
+          if(index<0||item.url!==url||positions.includes(index)||links.some(link=>link.key===item.key)){failed++;continue;}
+          links.push(item);positions.push(index);
+        }
+        return {...save({...record,wechatView:{...view,links,positions}}),viewNote:'新增 '+(urls.length-failed)+' 条可用链接，跳过 '+failed+' 条重复、未匹配或解析失败的链接。'};
+      }
+      const raw=await this.connection.windowHelper.profile(record.creator.name,signal);
+      signal.throwIfAborted();checkAccount();
+      const next=profileView(raw,record.wechatSeed,record.wechatView,select===true);
+      if(automatic&&!next.cards.length&&next.status!=='candidate')return record;
+      if(!next.cards.length && (record.wechatView.cards.length||next.status!=='candidate')) throw Error(profileHint(next.status,record.creator.name));
+      if(next.cards.length<record.wechatView.cards.length)return {...record,viewNote:'这次微信页面加载的作品较少，已保留上次的较长清单。请在作者主页下滑后再读取。'};
+      const updated={...record,wechatView:next,creator:{...record.creator,reason:profileHint(next.status,record.creator.name)}};
+      return save(updated);
+    },'正在读取微信中的公开作者主页');
+  }
+  async identify(source,{desktop=false}={}) {
     validSource(source);
     return this.exclusive(async signal => {
       const platform = platformOf(source); if (platform === 'B站') await this.requireLogin(platform, signal); let profile = profileFromUrl(source); const account = this.engine.accounts?.active(platform);
-      let creator;
+      let creator,wechatView,wechatSeed;
       if (['抖音', '小红书'].includes(platform)) creator = await this.browser.identify(source, platform, account?.id, signal);
       else if (platform === '视频号') {
         let parsed, parseError;
@@ -111,12 +231,43 @@ export class Creators {
         if (profile) creator = { ...creator, name: '视频号作者（昵称待读取）', id: profile.id, url: profile.url, reason: '已取得主页作者 ID。请连接本机视频号采集服务，并在微信中打开该作者主页，再重新识别。' };
         if (this.wechatCreators?.config().enabled) {
           try {
-            if(wechatCreatorId(item?.creatorId)&&item.identityStatus!=='pending') creator={...creator,identityStatus:'confirmed',supported:true,adapter:'wechat-collector',source,sourceObjectId:item.sourceId||null,needsCollector:false,reason:'已通过原视频分享链接确认作者；读取作者作品时自动准备微信连接。'};
-            else {
+            const allowProfile=Boolean(desktop&&!profile&&item?.author&&item.author!=='未知作者'&&this.connection?.windowHelper?.profile&&this.wechatCreators.config().automatic);
+            let view=allowProfile?await this.desktopWechatView(item,signal):null;
+            signal.throwIfAborted();
+            if(!view&&wechatCreatorId(item?.creatorId)&&item.identityStatus!=='pending') {
+              creator={...creator,identityStatus:'confirmed',supported:true,adapter:'wechat-collector',source,sourceObjectId:item.sourceId||null,needsCollector:false,reason:'已通过原视频分享链接确认作者；读取作者作品时自动准备微信连接。'};
+            } else if(!view) {
               const resolve=()=>profile?this.wechatCreators.identifyProfile(profile,signal):this.wechatCreators.identify(source,item,signal);
-              const confirmed=await(this.connection?this.connection.withConnection(signal,resolve,[profile?'creatorFeeds':'detail']):resolve());
-              requireWechatIdentity(confirmed);
-              creator={...creator,...confirmed,identityStatus:'confirmed',needsCollector:false};
+              try {
+                const confirmed=await(this.connection?this.connection.withConnection(signal,resolve,[profile?'creatorFeeds':'detail'],{allowProfile}):resolve());
+                requireWechatIdentity(confirmed);
+                creator={...creator,...confirmed,identityStatus:'confirmed',needsCollector:false};
+              } catch(error) {
+                if(!allowProfile||signal.aborted||error.code!=='WECHAT_LITEAPP_PROFILE')throw error;
+                // withConnection has returned the temporary network lease.
+                view=await this.desktopWechatView(item,signal,true);
+                if(!view)throw error;
+              }
+            }
+            if(view) {
+              if((this.engine.accounts?.active(platform)?.id||null)!==(account?.id||null))throw Error('视频号账号发生变化，请重新识别原链接');
+              const lastId=this.store.get('meta','lastCreator')?.id;
+              const last=lastId?this.store.get('creator',lastId):null;
+              const prior=last?.wechatView;
+              let reason=profileHint(view.status,creator.name);
+              if(prior?.cards?.length&&last.source===source&&item.url===source&&
+                  last.creator.accountId===(account?.id||null)&&prior.creatorId===view.creatorId&&
+                  prior.original>=0&&matchShare(prior,item)===prior.original){
+                if((view.count||view.cards.length)<prior.cards.length){
+                  view=relinkProfile(prior,item,prior.links);
+                  reason='微信刚重新加载，以下是上次保存的同一博主清单。点「读取更多」可继续获取。';
+                }else if(view.cards.length){
+                  view=relinkProfile(view,item,prior.links);
+                }
+              }
+              wechatView=view;wechatSeed=item;
+              creator={...creator,needsCollector:false,reason};
+              if(wechatCreatorId(item.creatorId)&&item.identityStatus!=='pending')creator.identityStatus='confirmed';
             }
           }
           catch (error) { if (signal.aborted) throw error; creator.reason = error.message; }
@@ -144,6 +295,7 @@ export class Creators {
         }
       } else throw new Error('该平台尚未接入博主识别');
       const record = { id: randomUUID(), creator: { ...creator, accountId: account?.id || null }, source, total: creator.total ?? null, items: [], scanned: 0, cursor: 1, seen: [], status: creator.supported ? 'identified' : 'needs-connection', complete: false, skipped: {}, createdAt: Date.now() };
+      if(wechatView)Object.assign(record,{wechatView,wechatSeed,status:'wechat-preview'});
       this.store.put('creator', record.id, record); this.store.put('meta', 'lastCreator', { id: record.id }); this.store.flush(); return record;
     }, '正在从原链接识别博主');
   }
@@ -206,9 +358,17 @@ export class Creators {
   }
   async page(id, rawFilters, reset = false, extend = false, options = {}) {
     const original = this.store.get('creator', id); if (!original) throw new Error('博主清单不存在，请重新识别');
+    if (original.creator.platform === '视频号' && !original.creator.supported && original.creator.reason) {
+      throw new Error(original.creator.reason + '（未确认稳定作者 ID，未读取作品）');
+    }
     if (original.creator.platform === '视频号') requireWechatIdentity(original.creator);
     if (!original.creator.supported) throw new Error(original.creator.reason);
     const batch = options?.batch === true && original.creator.adapter === 'wechat-collector';
+    // A split page is already in this verified creator record. A new read
+    // or a batch that will go beyond the buffer still requires the live page.
+    const localPage = original.creator.adapter === 'wechat-collector' && !reset && !original.restartRequired &&
+      (original.complete || (Array.isArray(original.collectorPending) && original.collectorPending.length > 0 &&
+        (!batch || original.collectorCursor?.end === true)));
     const onProgress = typeof options?.onProgress === 'function' ? options.onProgress : null;
     return this.exclusive(async signal => {
       if (original.creator.platform === 'B站') await this.requireLogin(original.creator.platform, signal);
@@ -287,6 +447,6 @@ export class Creators {
         }
       } while (batch && r.status === 'partial' && !r.complete && !signal.aborted);
       return r;
-    }, '正在分页读取博主作品', original.creator.platform === '视频号');
+    }, '正在分页读取博主作品', original.creator.platform === '视频号' && !localPage);
   }
 }

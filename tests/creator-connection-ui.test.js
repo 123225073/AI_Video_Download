@@ -122,6 +122,22 @@ test('作者页微信连接：真实 React 离线交互', { timeout: 120000 }, a
     await page.getByRole('status').getByText(/已发送.*打开请求/).waitFor();
     assert.match(await page.getByRole('status').innerText(),/未出现.*手动/);
   });
+  await t.test('微信 4.2 缓存为辅助线索，检测不会把未连接误报成旧 SDK 或已连接',async()=>{
+    const current={...waiting,liteAppCacheStatus:'in-use',waitingUntil:Date.now()+120000};
+    await mount({identifying:true,record:null,connection:current});
+    const dialog=page.getByRole('dialog');
+    assert.doesNotMatch(await dialog.innerText(),/含旧版|旧版 SDK|1 秒内|请先退出微信/);
+    assert.match(await dialog.innerText(),/重新进入仍无响应/);
+    await button('立即检测').click();await button('立即检测').waitFor();
+    assert.match(await dialog.innerText(),/仍未收到/);
+    await page.evaluate(current=>window.patchConnection({...current,liteAppCacheStatus:'releasing'}),current);
+    await page.getByText('等待缓存释放',{exact:true}).waitFor();
+    assert.doesNotMatch(await dialog.innerText(),/仍未收到|从托盘退出微信/);
+    await page.evaluate(current=>window.patchConnection({...current,liteAppCacheStatus:'cleaned',waitingUntil:Date.now()+120000}),current);
+    await page.getByText('网页缓存已备份',{exact:true}).waitFor();
+    assert.doesNotMatch(await dialog.innerText(),/等待缓存释放|从托盘退出微信/);
+    assert.deepEqual((await calls()).map(c=>c.method),['collectorStatus']);
+  });
   await t.test('已操作继续检测只探测现有连接，防重复且未连接时不误报成功',async()=>{
     await mount({identifying:true,record:null,connection:waiting});
     await page.evaluate(()=>window.holdProbe=true);

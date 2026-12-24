@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { randomUUID, createHash, X509Certificate } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -9,6 +10,17 @@ import YAML from 'yaml';
 const bundledHash = '5e0a943793f44b22dab938b0a0b49a7ce6c20a5a6119389c93f1495dda082d79';
 const adapterCapabilities=['search','detail','creatorFeeds'];
 const capabilityLabels={search:'搜索',detail:'详情',creatorFeeds:'作者作品',comments:'评论'};
+// A cancelled request, an unknown socket error or a timeout is not proof of release.
+export function listenerReleased(port=2023) {
+  return new Promise(resolve=>{
+    const socket=net.createConnection({host:'127.0.0.1',port});
+    const finish=closed=>{socket.destroy();resolve(closed);};
+    socket.setTimeout(750,()=>finish(false));
+    socket.once('connect',()=>finish(false));
+    socket.once('error',error=>finish(error.code==='ECONNREFUSED'));
+  });
+}
+function timedOut(error) { return error?.name==='TimeoutError'||error?.code==='ETIMEDOUT'; }
 function requiredCapabilities(required=adapterCapabilities){
   if(!Array.isArray(required)||required.some(key=>![...adapterCapabilities,'comments'].includes(key)))throw new Error('视频号接口能力要求无效');
   return [...new Set(required)];
@@ -76,7 +88,11 @@ export class CollectorConnection {
   status() { const policy=this.store.get('collector-policy','automatic');return {...this.state, activeTasks:this.members.size, keepAliveActive:Boolean(this.idleTimer && this.leaseFile), bundled:fs.existsSync(path.join(this.bin,'collector','wx_video_download.exe')), allowed:Boolean(policy?.allowed && (!this.certificate || policy.certificateFingerprint===this.certificate.fingerprint))}; }
   clearIdleTimer() { if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; } }
   shouldKeepAlive(failed) { return !failed && !this.closed && this.keepAliveMs > 0 && this.config().keepAlive !== false && this.leaseMode === 'routed' && Boolean(this.leaseFile) && this.state.phase === 'connected'; }
-  update(phase,label,extra={}) { this.state={phase,label,...extra}; this.changed(); }
+  update(phase,label,extra={}) {
+    const waiting=phase==='waiting'&&this.state?.phase==='waiting';
+    const previous=waiting?{liteAppCacheStatus:this.state.liteAppCacheStatus,waitingUntil:this.state.waitingUntil,pageConnected:this.state.pageConnected}:{};
+    this.state={phase,label,...previous,...extra}; this.changed();
+  }
   async api(route, body, timeout=15000, signal=null) {
     if(signal?.aborted)throw new Error('CANCELLED');
     const base=this.config().baseUrl; if (base !== 'http://127.0.0.1:2022') throw new Error('自动连接使用内置本机接口；自定义服务请关闭自动切换');
@@ -85,18 +101,47 @@ export class CollectorConnection {
     const result=await response.json(); if(Number(result.code)!==0) throw new Error('微信连接组件未完成请求，请重新准备连接'); return result.data;
   }
   async online() { try{return (await this.api('/api/channels/status',null,2500)).available === true;}catch{return false;} }
+  async verifyReleased(ports) {
+    const released=this.listenerReleased||listenerReleased;
+    for(let attempt=0;attempt<2;attempt++){
+      if(attempt)await delay(200);
+      for(const port of ports)if(!await released(port))return false;
+    }
+    return true;
+  }
   async stopProxy() {
     // proxy/config restart:true always starts the listener in v260907, even
     // with enabled:false. Use its explicit stop command and await release.
-    await this.api('/api/proxy/config',{values:{'proxy.enabled':false,'proxy.system':false},restart:false});
-    await this.api('/api/service/stop',{name:'interceptor'});
-    for(let i=0;i<40;i++){
-      // This endpoint also queries the Windows certificate store, which can
-      // exceed 2.5 seconds immediately after removing temporary trust.
-      const status=await this.api('/api/proxy/status');
+    for(const [route,body] of [['/api/proxy/config',{values:{'proxy.enabled':false,'proxy.system':false},restart:false}],['/api/service/stop',{name:'interceptor'}]]){
+      try {
+        await this.api(route,body);
+      } catch(error) {
+        if(error.cause?.code==='ECONNREFUSED'&&await this.verifyReleased([2022,2023]))return;
+        // A long page wait can leave a stale HTTP keep-alive socket. Retry
+        // only the idempotent local stop step, never a user operation.
+        if(!['UND_ERR_SOCKET','ECONNRESET','EPIPE'].includes(error.cause?.code))throw error;
+        await this.api(route,body);
+      }
+    }
+    // The stop was acknowledged. Check the configured loopback socket before
+    // asking Windows for a full certificate inventory on every idle expiry.
+    if(await this.verifyReleased([2023]))return;
+    const deadline=Date.now()+15000;
+    do {
+      // The aggregate status also walks the Windows certificate store. After
+      // a successful explicit stop, check the actual bound address if that stalls.
+      let status;
+      try { status=await this.api('/api/proxy/status',null,2500); }
+      catch(error){
+        if(error.cause?.code==='ECONNREFUSED'&&await this.verifyReleased([2022,2023]))return;
+        if(!timedOut(error))throw error;
+        if(await this.verifyReleased([2023]))return;
+        await delay(250);
+        continue;
+      }
       if(status?.service?.status==='stopped'&&status.service.listening===false)return;
       await delay(250);
-    }
+    }while(Date.now()<deadline);
     throw new Error('旧视频号采集代理尚未退出，未重载组件；请关闭下载器后重试，原网络保留');
   }
   async adapterReady(signal=null,timeout=8000,required=adapterCapabilities) {
@@ -120,23 +165,31 @@ export class CollectorConnection {
     }
     return '微信页面已连接，但采集适配版本未就绪；请刷新视频号页面以载入更新，已有内容和登录保留';
   }
-  async bootstrapPage(signal,deadline){
+  async bootstrapPage(signal,deadline,recheck=false,required=adapterCapabilities){
     // This helper is called only after apply + route activation and the final
     // network snapshot check. Its native side revalidates the exact document
     // immediately before invoking the owned toolbar; an acknowledgement is not
     // a websocket/adapter readiness signal.
     if(!this.windowHelper||!this.leaseFile||!this.status().allowed)return null;
     const manual=(status,found=false,refreshRequested=false)=>({status,found,refreshRequested,needsPage:true,message:
+      status==='liteapp'?'已识别新版微信视频号，完整采集暂未接通。博主清单可在微信打开作者主页后直接读取，无需重启或清理缓存。':
       status==='timeout'?(found?'已检测到微信视频号页面，但自动刷新确认超时；请在该页面选择“更多 → 刷新”，当前连接会继续等待。':'视频号页面检测超时，无法确认当前页面状态；请在微信视频号页面选择“更多 → 刷新”，当前连接会继续等待。'):
       status==='scan-limited'?'视频号页面检测达到安全上限，无法确认当前页面状态；请在微信视频号页面选择“更多 → 刷新”，当前连接会继续等待。':
       status==='not-found'?'尚未检测到可验证的视频号页面，请在电脑微信中打开视频号；当前连接会继续等待。':
       found?'已检测到微信视频号页面，但当前工具栏暂不支持自动刷新；新版微信请点右上角“独立窗口打开”或先切到“朋友圈”再点回“视频号”（独立窗口可选菜单“更多 → 刷新”），连接后会继续当前任务。':
       '当前 Windows 暂不支持自动确认视频号页面状态；新版微信请点视频号右上角“独立窗口打开”或先切到“朋友圈”再点回“视频号”（独立窗口可选菜单“更多 → 刷新”），当前连接会继续等待。'});
-    let found=false;signal.throwIfAborted();this.update('waiting','正在检测电脑微信中已打开的视频号页面',{needsPage:false,waitingUntil:deadline});
+    let found=false;signal.throwIfAborted();
+    if(!recheck)this.update('waiting','正在检测电脑微信中已打开的视频号页面',{needsPage:false,waitingUntil:deadline});
     try{
       signal.throwIfAborted();const state=await abortable(Promise.resolve().then(()=>{signal.throwIfAborted();return this.windowHelper.inspect(signal);}),signal);
       signal.throwIfAborted();
-      if(state?.ok!==true||state.status!=='found'||state.matched!==1){const result=manual(state?.status||'unavailable');this.update('waiting',result.message,{needsPage:true,waitingUntil:deadline,pageDetection:result.status});return result;}
+      if(state?.ok!==true||state.status!=='found'||state.matched!==1){
+        const result=manual(state?.status==='liteapp'&&state.ok!==true?'unavailable':state?.status||'unavailable');
+        if(!recheck||this.state.pageDetection!==result.status)this.update('waiting',result.message,{needsPage:true,waitingUntil:deadline,pageDetection:result.status});
+        return result;
+      }
+      // A manual reload may already have connected while the helper was scanning.
+      if(await abortable(this.online(),signal)&&await this.adapterReady(signal,Math.max(1,Math.min(3000,deadline-Date.now())),required))return {status:'online',found:true,refreshRequested:false};
       found=true;this.update('waiting','已检测到微信视频号页面，正在接入当前任务连接',{needsPage:false,waitingUntil:deadline,pageDetection:'found'});
       signal.throwIfAborted();if(Date.now()>=deadline||!this.status().allowed){const result=manual('unavailable',true);this.update('waiting',result.message,{needsPage:true,waitingUntil:deadline,pageDetection:'found'});return result;}
       const refreshed=await abortable(Promise.resolve().then(()=>{signal.throwIfAborted();return this.windowHelper.refresh(signal);}),signal);
@@ -167,13 +220,19 @@ export class CollectorConnection {
   }
   async startGuard(file) {
     const systemScript=path.join(this.bin,'collector','collector-system.ps1');
-    // Windows PowerShell exits silently with Node's DETACHED_PROCESS flag.
-    // A hidden Start-Process child survives the owner without requiring a console.
-    const args=`-NoProfile -NonInteractive -File "${systemScript}" -Action guard -StateFile "${file}"`;
-    const command=`Start-Process -FilePath 'powershell.exe' -ArgumentList '${args.replaceAll("'","''")}' -WindowStyle Hidden`;
-    const child=spawn('powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(command,'utf16le').toString('base64')],{windowsHide:true,stdio:'ignore'});
+    // Windows PowerShell exits silently under DETACHED_PROCESS. Without it
+    // Node kills the child with its owner. The bundled Node stays alive for
+    // the guard and avoids Start-Process's extra console on a busy machine.
+    const args=['-NoProfile','-NonInteractive','-File',systemScript,'-Action','guard','-StateFile',file];
+    const host=path.join(this.bin,'node','node.exe');
+    const supervisor=`const {spawn}=require('node:child_process');
+      const guard=spawn('powershell.exe',process.argv.slice(1),{windowsHide:true,stdio:'ignore'});
+      guard.on('error',()=>process.exit(1));
+      guard.on('exit',code=>process.exit(code??1));`;
+    const child=spawn(host,['-e',supervisor,'--',...args],{windowsHide:true,detached:true,stdio:'ignore'});
+    child.unref();
     let failed=false;child.on('error',()=>failed=true);
-    for(let i=0;i<40;i++){if(fs.existsSync(file+'.guard-ready'))return;if(failed || (child.exitCode!==null && child.exitCode!==0))break;await delay(250);}
+    for(let i=0;i<40;i++){if(failed||child.exitCode!==null||child.signalCode!==null)break;if(fs.existsSync(file+'.guard-ready'))return;await delay(250);}
     throw new Error('网络恢复守护未能启动，本次不切换系统代理');
   }
   recover() {
@@ -196,8 +255,33 @@ export class CollectorConnection {
     if(this.recovering)await this.recovering;
     if(this.closed)throw new Error('应用正在退出');
     if(this.state.phase==='error')throw new Error('上次网络恢复尚未完成，请先点击恢复原网络');
-    if(!this.preparing)this.preparing=this.prepareComponent().finally(()=>this.preparing=null);
+    if(!this.preparing)this.preparing=this.prepareComponent().catch(error=>{
+      const failure=timedOut(error)?new Error('微信采集组件准备超时，请重试；无需重新登录微信'):error;
+      if(this.state.phase==='preparing')this.update('idle',timedOut(error)?failure.message:'微信采集组件准备失败，请检查组件后重试');
+      throw failure;
+    }).finally(()=>this.preparing=null);
     return this.preparing;
+  }
+  async certificatePem() {
+    const response=await this.fetch(new URL('/api/proxy/certificate/pem',this.config().baseUrl),{redirect:'error',signal:AbortSignal.timeout(10000)});
+    if(!response.ok)throw new Error('本机专用证书未准备好');
+    const pem=await response.text();
+    if(!pem.includes('BEGIN CERTIFICATE') || pem.length>32768)throw new Error('本机证书格式异常');
+    return pem;
+  }
+  async currentCertificate() {
+    // Fetch the live public certificate every time. Only the previously approved
+    // exact fingerprint can avoid the slow Windows trust-store inventory.
+    const policy=this.store.get('collector-policy','automatic');
+    if(!policy?.allowed||!/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(policy.certificateFingerprint))return null;
+    try {
+      const pem=await this.certificatePem(),cert=new X509Certificate(pem);
+      const name=cert.subject.split('\n').find(field=>/^CN=Fengsha-WeChat-[0-9a-f]{8}$/.test(field))?.slice(3);
+      const now=Date.now(),until=cert.validToDate?.getTime();
+      if(!name||!cert.ca||cert.fingerprint256!==policy.certificateFingerprint||
+         !(cert.validFromDate?.getTime()<=now&&until>now+86400000&&until<=now+2*366*86400000))return null;
+      return {name,pem};
+    } catch { return null; }
   }
   async prepareComponent() {
     this.update('preparing','正在准备内置视频号组件');
@@ -251,16 +335,16 @@ export class CollectorConnection {
         if(!applied)throw new Error('采集搜索扩展重载尚未完成，请稍后重新准备连接');
       }
     }
-    let certificate=await this.api('/api/proxy/certificate/status');
-    if(certificate.is_legacy || !certificate.name?.startsWith('Fengsha-WeChat-') || new Date(certificate.detail?.not_after).getTime() < Date.now()+86400000 || new Date(certificate.detail?.not_after).getTime()>Date.now()+2*366*86400000) {
-      const proxy=await this.api('/api/proxy/status');
+    const current=await this.currentCertificate();
+    let certificate=current||await this.api('/api/proxy/certificate/status',null,60000);
+    if(!current&&(certificate.is_legacy || !certificate.name?.startsWith('Fengsha-WeChat-') || new Date(certificate.detail?.not_after).getTime() < Date.now()+86400000 || new Date(certificate.detail?.not_after).getTime()>Date.now()+2*366*86400000)) {
+      const proxy=await this.api('/api/proxy/status',null,60000);
       if(proxy.service?.listening || proxy.proxy?.listening) throw new Error('已有其他微信采集连接正在使用该端口，请先关闭它或选择手动连接');
       await this.api('/api/proxy/certificate/generate',{name:`Fengsha-WeChat-${randomUUID().slice(0,8)}`,valid_years:2,install:false,restart:false}); certificate=await this.api('/api/proxy/certificate/status');
     }
-    const response=await this.fetch(new URL('/api/proxy/certificate/pem',this.config().baseUrl),{redirect:'error',signal:AbortSignal.timeout(10000)}); if(!response.ok) throw new Error('本机专用证书未准备好');
-    const pem=await response.text(); if(!pem.includes('BEGIN CERTIFICATE') || pem.length>32768) throw new Error('本机证书格式异常');
-    const file=path.join(this.directory,'local-certificate.pem');fs.writeFileSync(file,pem);
+    const pem=current?.pem||await this.certificatePem();
     const parsed=new X509Certificate(pem);if(!parsed.ca || parsed.validToDate < new Date() || !parsed.subject.includes(certificate.name))throw new Error('本机证书身份异常，请检查视频号连接');
+    const file=path.join(this.directory,'local-certificate.pem');fs.writeFileSync(file,pem);
     this.certificate={name:certificate.name,file,fingerprint:parsed.fingerprint256}; this.update('prepared','组件已准备；识别和下载时自动连接，微信登录仍在微信完成'); return this.status();
   }
   async allow() {
@@ -268,7 +352,7 @@ export class CollectorConnection {
     if(!await this.consent({certificate:this.certificate.name,proxyBefore:inspection.proxy.ProxyServer.value || '直接连接',upstream})) return false;
     this.store.put('collector-policy','automatic',{allowed:true,certificateFingerprint:this.certificate.fingerprint,confirmedAt:Date.now()});this.store.flush();this.changed();return true;
   }
-  async begin(signal,required=adapterCapabilities) {
+  async begin(signal,required=adapterCapabilities,canUseProfile=null) {
     if(!this.certificate)await this.prepare(); if(signal.aborted) throw new Error('CANCELLED');
     // A live websocket can survive restoration while /__assets requests no
     // longer reach our component. Keep the task-scoped route for operations,
@@ -297,18 +381,14 @@ export class CollectorConnection {
       if(!unchanged)throw new Error('连接准备期间系统代理发生变化，视频号采集已停止，请重试');
     }
     else if (!Number(applied.proxy?.ProxyEnable?.value) || applied.proxy?.ProxyServer?.value !== '127.0.0.1:2023' || applied.proxy?.AutoConfigURL?.value) throw new Error('系统代理切换未生效或已被其他程序修改，微信采集已停止；请检查代理软件的系统代理设置后再试');
-    const deadline=Date.now()+this.waitMs;
-    let liteAppCache=!pageReady&&this.prepareLiteAppCache?await this.prepareLiteAppCache().catch(()=>null):null;
-    const cacheStatus=liteAppCache?.status==='needs-wechat-restart'||liteAppCache?.status==='cleaned'?liteAppCache.status:undefined;
-    if(liteAppCache?.status==='needs-wechat-restart'){
-      this.update('waiting','检测到微信 4.2 存有旧版视频号缓存：请保持本弹窗打开，右键右下角任务栏微信图标 → 退出微信，软件将在 1 秒内自动清理并提示您重开微信。',{needsPage:true,waitingUntil:deadline,liteAppCacheStatus:'needs-wechat-restart'});
-    }else if(liteAppCache?.status==='cleaned'){
-      this.update('waiting','已自动清理微信 4.2 旧版视频号缓存：现在请打开电脑微信并进入“视频号”，连接后将自动继续当前任务。',{needsPage:true,waitingUntil:deadline,liteAppCacheStatus:'cleaned'});
-    }else{
-      this.update('waiting',plan?'视频号专用分流已开启，Clash 保持运行：请打开或重新进入微信的视频号页面':'连接已临时开启：请在微信中打开或重新进入视频号页面，连接后自动继续',{needsPage:!pageReady,waitingUntil:deadline});
-    }
-    let pageBootstrap=!pageReady&&liteAppCache?.status!=='needs-wechat-restart'?await this.bootstrapPage(signal,deadline):null,pageOpened=false,lastBootstrap=Date.now();
-    const canFallbackOpen=!pageReady&&liteAppCache?.status!=='needs-wechat-restart'&&this.openPage&&(!pageBootstrap||pageBootstrap.status==='not-found'||(pageBootstrap.found&&!pageBootstrap.refreshRequested&&['unsupported-toolbar','unsupported-menu','unavailable'].includes(pageBootstrap.status)));
+    let deadline=Date.now()+this.waitMs;
+    // Finding a resource URL on disk does not establish its version, which
+    // profile is active or whether the live page can connect. Always bootstrap.
+    let liteAppCache=!pageReady&&this.prepareLiteAppCache?await this.prepareLiteAppCache({signal}).catch(()=>null):null;
+    signal.throwIfAborted();
+    this.update('waiting',plan?'视频号专用分流已开启，Clash 保持运行：请打开或重新进入微信的视频号页面':'连接已临时开启：请在微信中打开或重新进入视频号页面，连接后自动继续',{needsPage:!pageReady,waitingUntil:deadline,liteAppCacheStatus:liteAppCache?.status});
+    let pageBootstrap=!pageReady?await this.bootstrapPage(signal,deadline,false,required):null,pageOpened=false,lastBootstrap=Date.now();
+    const canFallbackOpen=!pageReady&&this.openPage&&(!pageBootstrap||pageBootstrap.status==='not-found'||(pageBootstrap.found&&!pageBootstrap.refreshRequested&&['unsupported-toolbar','unsupported-menu','unavailable'].includes(pageBootstrap.status)));
     if(canFallbackOpen){this.update('waiting','正在自动打开电脑微信的视频号；连接后继续当前任务。若未自动进入，请按连接提示打开并刷新视频号。',{needsPage:true,waitingUntil:deadline});try{signal.throwIfAborted();await this.openPage(signal);pageOpened=true;}catch(e){if(signal.aborted)throw e;this.update('waiting',e.message+' 请在电脑微信进入视频号并刷新；无需关闭现有代理。',{needsPage:true,waitingUntil:deadline});}}
     // The registered URI may reveal a cached page that existed before this
     // lease. Recheck after opening, rather than waiting forever for an old
@@ -317,24 +397,46 @@ export class CollectorConnection {
     if(pageOpened&&pageBootstrap?.status==='not-found'&&Date.now()<deadline&&!await abortable(this.online(),signal)){
       signal.throwIfAborted();this.update('waiting','已请求打开视频号，正在等待页面就绪后核对当前任务连接',{needsPage:true,waitingUntil:deadline});
       await delay(Math.max(1,Math.min(500,deadline-Date.now())),signal);signal.throwIfAborted();
-      if(Date.now()<deadline&&!await abortable(this.online(),signal)){pageBootstrap=await this.bootstrapPage(signal,deadline);lastBootstrap=Date.now();}
+      if(Date.now()<deadline&&!await abortable(this.online(),signal)){pageBootstrap=await this.bootstrapPage(signal,deadline,true,required);lastBootstrap=Date.now();}
     }
     let pageOnline=false,refreshRequested=pageBootstrap?.refreshRequested===true;
     do {
       if(signal.aborted)throw new Error('CANCELLED');
-      if(!pageOnline&&this.prepareLiteAppCache&&liteAppCache?.status==='needs-wechat-restart'&&Date.now()<deadline){
-        const nextCache=await this.prepareLiteAppCache().catch(()=>liteAppCache);
-        if(nextCache?.status==='cleaned'||nextCache?.status==='clean'){
-          liteAppCache=nextCache;
-          this.update('waiting','已自动清理微信 4.2 旧版视频号缓存！现在请重新打开电脑微信并进入“视频号”，连接会自动继续。',{needsPage:true,waitingUntil:deadline,liteAppCacheStatus:'cleaned'});
+      let online=await abortable(this.online(),signal);
+      if(!online&&pageOnline){
+        pageOnline=false;
+        this.update('waiting','微信视频号页面连接已断开。请重新进入视频号，已读取的清单会保留。',{needsPage:true,pageConnected:false,liteAppCacheStatus:liteAppCache?.status});
+      }
+      if(!online&&['in-use','releasing'].includes(liteAppCache?.status)&&Date.now()<deadline){
+        const previous=liteAppCache;
+        liteAppCache=await this.prepareLiteAppCache({signal,previous}).catch(()=>previous);
+        signal.throwIfAborted();
+        if(liteAppCache.status!==previous.status){
+          if(liteAppCache.status==='cleaned'){
+            deadline=Date.now()+this.waitMs;
+            pageBootstrap={status:'not-found'};refreshRequested=false;lastBootstrap=Date.now();
+          }
+          const message=liteAppCache.status==='cleaned'?'已备份并移开刚才使用的网页缓存。请重新登录电脑微信并进入视频号，当前任务会继续。':
+            liteAppCache.status==='releasing'?'微信主程序已退出，正在等待网页缓存解除占用，请稍候。':'无法安全确认缓存状态，已保留原文件。请重新进入视频号。';
+          this.update('waiting',message,{needsPage:true,waitingUntil:deadline,liteAppCacheStatus:liteAppCache.status,pageDetection:pageBootstrap?.status});
         }
       }
-      if(!pageOnline&&pageOpened&&pageBootstrap?.status==='not-found'&&!refreshRequested&&Date.now()-lastBootstrap>=1000&&Date.now()<deadline&&!await abortable(this.online(),signal)){
-        pageBootstrap=await this.bootstrapPage(signal,deadline);lastBootstrap=Date.now();
+      const recheck=pageBootstrap?.status==='not-found'?1000:
+        ['liteapp','unsupported-document-url','unsupported-document-query','ambiguous','changed'].includes(pageBootstrap?.status)?2500:0;
+      if(!online&&recheck&&!refreshRequested&&liteAppCache?.status!=='releasing'&&Date.now()-lastBootstrap>=recheck&&Date.now()<deadline){
+        pageBootstrap=await this.bootstrapPage(signal,deadline,true,required);lastBootstrap=Date.now();
         if(pageBootstrap?.refreshRequested===true)refreshRequested=true;
+        online=await abortable(this.online(),signal);
       }
-      if(await abortable(this.online(),signal)){
+      // This is a handoff for desktop author identification only. Do not
+      // cancel a connection that another operation is waiting to use.
+      if(!online&&pageBootstrap?.status==='liteapp'&&canUseProfile?.()){
+        throw Object.assign(Error('已识别新版微信，正在切换到微信主页清单'),{code:'WECHAT_LITEAPP_PROFILE'});
+      }
+      if(online){
         pageOnline=true;
+        this.state.pageConnected=true;
+        this.state.liteAppCacheStatus=undefined;
         if(await this.adapterReady(signal,Math.max(1,Math.min(8000,deadline-Date.now())),required)){this.update('connected','当前任务所需微信接口已就绪 · 任务结束后自动恢复原网络');return;}
         if(signal.aborted)throw new Error('CANCELLED');
         const staleRuntime=(this.adapterState?.version!==undefined&&this.adapterState.version!==4)||this.adapterState?.hashMatches===false;
@@ -364,9 +466,19 @@ export class CollectorConnection {
       }
       await delay(Math.max(1,Math.min(1000,deadline-Date.now())),signal);
     }while(Date.now()<deadline);
-    throw new Error(pageOnline?this.adapterMessage(required)+'；原网络将自动恢复':pageBootstrap&&pageBootstrap.status!=='not-found'?pageBootstrap.message+'；尚未接入采集组件，原网络将自动恢复':'微信视频号页面尚未连接，原网络将自动恢复；请打开视频号页面后重试');
+    if(!pageOnline&&liteAppCache?.status==='releasing')throw new Error('微信网页缓存仍被占用，未移动文件。请稍后重试，原网络将自动恢复');
+    if(!pageOnline&&pageBootstrap?.status==='liteapp')throw new Error('微信新版页面未接通完整采集，原网络将自动恢复。已读取的清单会保留，可使用公开主页和分享链接，无需重复重启微信。');
+    const cause=pageBootstrap?.message?.split(/[；。]/)[0];
+    throw new Error(pageOnline?this.adapterMessage(required)+'；原网络将自动恢复':cause&&pageBootstrap.status!=='not-found'?cause+'。视频号尚未接入，等待已超时，原网络将自动恢复':'微信视频号页面尚未连接，原网络将自动恢复；请打开视频号页面后重试');
   }
-  async withConnection(signal,operation,required=adapterCapabilities,{ quiet = false } = {}) {
+  async prepareApproved(signal) {
+    await this.prepare();
+    if(this.closed||signal?.aborted)throw new Error('CANCELLED');
+    if(this.status().allowed)return;
+    if(!this.approving)this.approving=this.allow().finally(()=>this.approving=null);
+    if(!await abortable(this.approving,signal)||!this.status().allowed)throw new Error('尚未确认微信自动连接，请在视频号连接中完成首次确认');
+  }
+  async withConnection(signal,operation,required=adapterCapabilities,{ quiet = false, allowProfile = false } = {}) {
     required=requiredCapabilities(required);
     if(this.closed) throw new Error('应用正在退出');
     if(signal?.aborted)throw new Error('CANCELLED');
@@ -381,8 +493,8 @@ export class CollectorConnection {
     // certificate, proxy change, page refresh or native app launch.
     if(quiet && (!this.started || this.state.phase !== 'connected' || !this.status().allowed))
       throw new Error('WECHAT_CONNECT_REQUIRED');
-    if(!this.started)await this.prepare();
-    if(!this.status().allowed) {if(!this.approving)this.approving=this.allow().finally(()=>this.approving=null);if(!await abortable(this.approving,signal))throw new Error('尚未确认微信自动连接，请在视频号连接中完成首次确认');}
+    if(!this.started)await this.prepareApproved(signal);
+    else if(!this.status().allowed)throw new Error('微信自动连接授权已更改，请先恢复原网络后重试');
     // Preparation/confirmation can outlive a previous task's final restoration.
     // Recheck after those awaits before joining or starting a lease.
     if(this.ending)await this.ending;
@@ -392,15 +504,28 @@ export class CollectorConnection {
     let failed=false;
     try {
       if(wasKeepAlive&&this.members.size===1&&this.started&&this.leaseFile&&this.state.phase==='connected'){
-        const alive=await abortable(this.online(),signal)&&await this.adapterReady(signal,8000,required);
-        if(signal?.aborted)throw new Error('CANCELLED');
-        if(!alive){
-          // Keep-alive lease lost its WeChat page; cleanly re-establish a fresh lease.
-          await this.finish();
-        }
+        // A resolved start promise only describes the previous task. All new
+        // users must wait for the same liveness probe and any restoration.
+        this.revalidating=(async()=>{
+          const alive=await this.online()&&await this.adapterReady(this.controller?.signal,8000,required);
+          if(!alive)await this.finish();
+        })().finally(()=>this.revalidating=null);
+      }
+      if(this.revalidating){
+        await this.revalidating;
+        if(this.closed||signal?.aborted)throw new Error('CANCELLED');
+        // The service itself may have exited, so re-check its configuration
+        // and current certificate before creating another lease.
+        if(!this.started&&!quiet)await this.prepareApproved(signal);
       }
       if(quiet && !this.started)throw new Error('WECHAT_CONNECT_REQUIRED');
-      if(!this.started){this.controller=new AbortController();this.startedRequired=required;this.started=this.begin(this.controller.signal,required);}
+      if(this.closed||signal?.aborted)throw new Error('CANCELLED');
+      if(!this.started){
+        this.controller=new AbortController();
+        this.startedRequired=required;
+        const canUseProfile=allowProfile===true&&!quiet?()=>this.members.size===1&&this.members.has(member):null;
+        this.started=this.begin(this.controller.signal,required,canUseProfile);
+      }
       await abortable(this.started,signal); if(signal?.aborted) throw new Error('CANCELLED');
       // Each joining task checks any additional capability before it runs. Do
       // not widen the first task's gate or cancel it when another task fails.

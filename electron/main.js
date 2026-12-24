@@ -230,7 +230,7 @@ else {
   handle('user-search-show', () => userSearch.browser.show());
   // Automatic temporary connection was explicitly requested. Certificate identity,
   // CurrentUser scope, per-task leases and recovery remain enforced by the helper.
-  collectorConnection = new CollectorConnection(store,bin,path.join(app.getPath('userData'),'视频号连接'),changed,{consent:async()=>true,keepAliveMs:!testMode?15*60*1000:0,openPage:signal=>openWeChatChannels(uri=>shell.openExternal(uri),signal),windowHelper:!testMode||process.env.FENGSHA_TEST_WECHAT_WINDOW==='1'?new WeChatWindowHelper(bin):undefined,prepareLiteAppCache:!testMode?()=>prepareLiteAppSdkCache():undefined});
+  collectorConnection = new CollectorConnection(store,bin,path.join(app.getPath('userData'),'视频号连接'),changed,{consent:async()=>true,keepAliveMs:!testMode?15*60*1000:0,openPage:signal=>openWeChatChannels(uri=>shell.openExternal(uri),signal),windowHelper:!testMode||process.env.FENGSHA_TEST_WECHAT_WINDOW==='1'?new WeChatWindowHelper(bin):undefined,prepareLiteAppCache:!testMode?prepareLiteAppSdkCache:undefined});
   // Inspect the WeChat cache only when the user actually connects.
   creators.connection=collectorConnection;wechat.collector=wechatCreators;wechat.connection=collectorConnection;
   contentSearch=new ContentSearch({accounts,creators,userSearch,bilibili:engine.bilibili,wechat:wechatCreators,browser:new ContentBrowser(accounts),store,changed});
@@ -367,7 +367,12 @@ else {
   handle('stop-parse', () => { parseController?.abort(); });
   handle('enqueue', (items, options) => queue.enqueue(items, options));
   handle('remove-records',(kind,ids)=>queue.removeRecords(kind,ids));
-  handle('creator-identify', text => { searchNotBusy(); if (parseProgress) throw new Error('正在识别视频，请等待当前识别结束'); const urls = linksFromText(text); if (urls.length !== 1) throw new Error('识别博主时请粘贴一个视频或博主主页链接'); return creators.identify(urls[0]); });
+  handle('creator-identify', text => { searchNotBusy(); if (parseProgress) throw new Error('正在识别视频，请等待当前识别结束'); const urls = linksFromText(text); if (urls.length !== 1) throw new Error('识别博主时请粘贴一个视频或博主主页链接'); return creators.identify(urls[0],{desktop:true}); });
+  handle('creator-wechat-view', (id,options) => {
+    searchNotBusy();
+    if(parseProgress)throw Error('请等待当前识别结束');
+    return creators.readWechatView(id,options);
+  });
   handle('creator-page', (id, rawFilters, reset = false, extend = false) => {
     searchNotBusy();
     const record = store.get('creator', id);
@@ -415,14 +420,12 @@ else {
     socket.once('error',()=>finish(false));
   });
   handle('collector-status',async()=>{
-    let ready=false,connected=false,proxyListening=false,adapterReady=false,detail='',liteAppCacheStatus=undefined;
+    let ready=false,connected=false,proxyListening=false,adapterReady=false,detail='';
     try{const channel=await wechatCreators.test();ready=true;connected=channel.connected;detail=channel.detail||'';}catch{}
     proxyListening=await tcpListening(2023);
-    if(!connected&&!testMode){
-      try{const cache=await prepareLiteAppSdkCache();if(cache.status==='needs-wechat-restart'||cache.status==='cleaned')liteAppCacheStatus=cache.status;}catch{}
-    }
-    if(ready&&connected){try{adapterReady=await collectorConnection.adapterReady(null,3000);}catch{}}
-    return {...collectorConnection.status(),ready,connected,proxyListening,adapterReady,detail,...(liteAppCacheStatus?{liteAppCacheStatus}:{}),checkedAt:Date.now()};
+    // A status query must not move WeChat files or require unrelated features.
+    if(ready&&connected){try{adapterReady=await collectorConnection.adapterReady(null,3000,collectorConnection.startedRequired??undefined);}catch{}}
+    return {...collectorConnection.status(),ready,connected,proxyListening,adapterReady,detail,checkedAt:Date.now()};
   });
   const guides = { googleLogin: 'https://support.google.com/accounts/answer/7675428?co=GENIE.Platform%3DDesktop&hl=zh-Hans', cpa: 'https://cpa.fengsha.online/', collector: 'https://ltaoo.github.io/wx_channels_download/', transcriber: 'https://github.com/wendy7756/AI-Video-Transcriber', audio: 'https://platform.openai.com/docs/guides/speech-to-text' };
   handle('guide', id => { if (!guides[id]) throw new Error('帮助页面不存在'); return shell.openExternal(guides[id]); });

@@ -163,6 +163,34 @@ export class ExternalBrowser extends EventEmitter{
     })();
     try{return await this.connecting;}finally{this.connecting=null;}
   }
+  // Chrome --no-startup-window can accept CDP while rejecting every hidden
+  // target until the first frame exists. Only the dedicated, rechecked profile
+  // may briefly create a minimized blank frame. Never put a site in it.
+  async warmWechatFrame(connection){
+    if(this.warmingFrame)return this.warmingFrame;
+    const current=()=>!this.closing&&this.connection===connection&&connection.connected;
+    const close=id=>id&&connection.connected?connection.send('Target.closeTarget',{targetId:id}).catch(()=>{}):undefined;
+    this.warmingFrame=(async()=>{
+      const state=await this.managed.status();
+      if(!current()||!state.available||state.mode!=='managed'||!state.socketURL||state.socketURL!==this.lastStatus?.socketURL||state.socketURL!==connection.socket.url)return false;
+      if(this.warmFrame?.connection===connection)return true;
+      let blank,anchor;
+      try{
+        blank=(await connection.send('Target.createTarget',{url:'about:blank',newWindow:true,windowState:'minimized',background:true})).targetId;
+        if(!blank||!current())return false;
+        const {bounds}=await connection.send('Browser.getWindowForTarget',{targetId:blank});
+        if(bounds?.windowState!=='minimized'||!current())return false;
+        anchor=(await connection.send('Target.createTarget',{url:'about:blank',background:true,hidden:true})).targetId;
+        if(!anchor||!current())return false;
+        // Keep a blank hidden frame between the two requests of a share
+        // lookup. It contains no navigation, handlers or account details.
+        const frame={connection,id:anchor};
+        frame.timer=setTimeout(()=>{if(this.warmFrame===frame){this.warmFrame=null;void close(frame.id);}},30000);
+        frame.timer.unref?.();this.warmFrame=frame;anchor=null;return true;
+      }finally{await close(blank);await close(anchor);}
+    })();
+    try{return await this.warmingFrame;}finally{this.warmingFrame=null;}
+  }
   async open(url,{platform,allowURL,onEvent,waitUntil='domcontentloaded',timeoutMs=30000,navigate=true,deferNavigation=false,hidden=false,inspectOnly=false}={}){
     const allowed=value=>externalOfficialURL(platform,value)&&(!allowURL||allowURL(value));
     if(!allowed(url))throw Error('只允许在所选平台的官方网页中继续。');
@@ -181,6 +209,11 @@ export class ExternalBrowser extends EventEmitter{
         // exists. Retry only this explicit pre-creation rejection, never a
         // timeout or an uncertain result, and never fall back to a visible tab.
         if(!hidden||headless||this.mode!=='managed'||!/^Hidden target can be created only when remote debugging is enabled/.test(error.message))throw error;
+        if(attempt===1&&platform==='视频号'&&!inspectOnly&&this.managed?.status&&this.lastStatus?.mode==='managed'){
+          const ready=await this.warmWechatFrame(connection).catch(()=>false);
+          if(this.closing||this.connection!==connection||!connection.connected)throw Error('浏览器连接准备已取消');
+          if(ready)continue;
+        }
         if(attempt===3)throw Error('专用浏览器暂时不能在后台打开网页。请在账号管理打开该平台的官方页后重试。');
         await delay([350,700,1200][attempt]);
         if(this.closing||this.connection!==connection||!connection.connected)throw Error('浏览器连接准备已取消');
@@ -204,6 +237,9 @@ export class ExternalBrowser extends EventEmitter{
     this.closing=(async()=>{
       this.generation++;this.managed?.cancelPending();this.pendingConnection?.close();
       await this.connecting?.catch(()=>{});
+      await this.warmingFrame?.catch(()=>{});
+      const frame=this.warmFrame;this.warmFrame=null;
+      if(frame){clearTimeout(frame.timer);if(frame.connection.connected)await frame.connection.send('Target.closeTarget',{targetId:frame.id}).catch(()=>{});}
       const tabs=[...this.tabs.values()],results=await Promise.allSettled(tabs.map(tab=>tab.close()));
       for(const tab of tabs)tab.detached();
       const connection=this.connection;this.connection=null;connection?.close();return results;

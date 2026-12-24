@@ -17,6 +17,9 @@ export default function CollectorConnectionPrompt({ connection, perform, onStop,
   const hasDeadline = Number.isFinite(deadline) && deadline > 0;
   const remaining = hasDeadline ? Math.max(0, Math.ceil((deadline - now) / 1000)) : null;
   useEffect(() => {
+    setProbe(null); setMessage('');
+  }, [connection.liteAppCacheStatus, connection.pageDetection, connection.pageConnected, deadline]);
+  useEffect(() => {
     if (!hasDeadline) return;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -39,7 +42,7 @@ export default function CollectorConnectionPrompt({ connection, perform, onStop,
     try {
       setMessage('正在向电脑微信发送打开请求…');
       await perform('collectorOpenPage');
-      if (mounted.current) setMessage('已发送微信打开请求，尚未确认视频号窗口已打开。若未出现视频号窗口，请手动在电脑微信左侧进入“视频号”（新版内嵌页可点右上角“独立窗口打开”或先切“朋友圈”再点回“视频号”），再返回检测。');
+      if (mounted.current) setMessage('已发送微信打开请求。若未出现视频号窗口，请手动从微信“发现”进入“视频号”。接入后任务会自动继续。');
     }
     catch (error) { if (mounted.current) setMessage(error.message); }
   }
@@ -63,12 +66,14 @@ export default function CollectorConnectionPrompt({ connection, perform, onStop,
         setMessage(`${clock}（第 ${nextCount} 次检测）：尚未检测到本机采集服务响应；请稍候再试，或停止后重新发起读取。`);
       } else if (status && 'proxyListening' in status && !status.proxyListening) {
         setMessage(`${clock}（第 ${nextCount} 次检测）：采集服务在线，但微信代理分流通道尚未就绪，尚未检测到视频号页面连接；请稍候或停止后重试。`);
-      } else if (status?.liteAppCacheStatus === 'needs-wechat-restart') {
-        setMessage(`${clock}（第 ${nextCount} 次检测）：微信 4.2 仍在使用未注入的旧版视频号缓存，尚未检测到视频号页面连接。请保持此窗口开启并右键右下角托盘“退出微信”，软件会在 1 秒内自动清理旧缓存，再重开微信进入视频号即可接入。`);
+      } else if (connection.pageDetection==='liteapp') {
+        setMessage(clock+' 已检测到新版视频号页面，仍在等待完整采集。可停止并返回博主清单。');
+      } else if (status?.liteAppCacheStatus === 'releasing') {
+        setMessage(`${clock} 微信已退出，正在等待网页缓存释放。文件仍被占用时不会移动。`);
       } else if (status?.liteAppCacheStatus === 'cleaned') {
-        setMessage(`${clock}（第 ${nextCount} 次检测）：已自动清理微信 4.2 旧版缓存，尚未检测到视频号页面连接。现在请打开电脑微信并进入“视频号”，连接会自动继续。`);
+        setMessage(`${clock} 原网页缓存已备份。请重开电脑微信并进入视频号，当前任务仍在等待。`);
       } else {
-        setMessage(`${clock}（第 ${nextCount} 次检测）：采集服务与分流已就绪，但仍未收到微信视频号页面回连。新版微信 4.2 首次连接若切换“朋友圈 → 视频号”仍未接通，请右键任务栏托盘彻底退出微信再重新打开进入视频号（清理旧缓存，仅需一次）。`);
+        setMessage(`${clock}（第 ${nextCount} 次检测）仍未收到视频号页面连接。请保持此窗口，重新进入微信视频号或在独立窗口刷新。`);
       }
     } catch (error) { if (mounted.current) setMessage(error.message); }
     finally { checking.current = false; if (mounted.current) setDetecting(false); }
@@ -83,8 +88,9 @@ export default function CollectorConnectionPrompt({ connection, perform, onStop,
   }
   const serviceOk = probe ? probe.ready !== false : true;
   const proxyOk = probe && 'proxyListening' in probe ? Boolean(probe.proxyListening) : true;
-  const pageOk = Boolean(probe?.connected);
-  const liteCache = probe?.liteAppCacheStatus || connection?.liteAppCacheStatus;
+  const pageOk = Boolean(probe?.connected ?? connection.pageConnected);
+  const liteCache = !pageOk && (connection?.liteAppCacheStatus || probe?.liteAppCacheStatus);
+  const litePage = !pageOk && connection.pageDetection==='liteapp';
   return <div className="collector-prompt-backdrop">
     <section ref={dialog} className="collector-prompt-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId} onKeyDown={keepFocus}>
       <div className="collector-prompt-head">
@@ -94,17 +100,18 @@ export default function CollectorConnectionPrompt({ connection, perform, onStop,
       <div className="collector-prompt-checks" aria-label="连接实时状态">
         <span className={`collector-check-pill ${serviceOk ? 'ok' : 'warn'}`}><i/>采集服务：{serviceOk ? '已就绪' : '未响应'}</span>
         <span className={`collector-check-pill ${proxyOk ? 'ok' : 'warn'}`}><i/>分流通道：{proxyOk ? '已开启' : '未监听'}</span>
-        <span className={`collector-check-pill ${pageOk ? 'ok' : 'pending'}`}><i/>微信页面：{pageOk ? '已连接' : '等待重载'}</span>
-        {liteCache === 'needs-wechat-restart' && <span className="collector-check-pill warn"><i/>微信缓存：含旧版 SDK（请先退出微信）</span>}
-        {liteCache === 'cleaned' && <span className="collector-check-pill ok"><i/>微信缓存：已清理（请重开微信）</span>}
+        <span className={`collector-check-pill ${pageOk ? 'ok' : 'pending'}`}><i/>微信页面：{pageOk ? '已连接' : litePage ? '已识别新版页面' : '等待重载'}</span>
+        {liteCache === 'releasing' && <span className="collector-check-pill pending"><i/>等待缓存释放</span>}
+        {liteCache === 'cleaned' && <span className="collector-check-pill ok"><i/>网页缓存已备份</span>}
+        {liteCache === 'unavailable' && <span className="collector-check-pill pending"><i/>原缓存已保留</span>}
       </div>
       <p className="collector-prompt-lead">{connection.label || '原任务正在等待微信视频号连接。'}</p>
       {hasDeadline && remaining === 0 && <p className="collector-prompt-timeout">等待已超时，正在等待后台返回原因；已有结果保留。</p>}
-      <ol>
-        <li><strong>确保打开官方视频号窗口</strong>：微信未登录时先完成登录，未出现视频号可点击下方“打开微信视频号”；保持窗口打开，浏览器分享页无法建立连接。</li>
-        <li><strong>触发一次视频号页面重新加载（关键）</strong>：连接开启前已打开的旧页面无法自动接入。<strong>新版微信（4.2 内嵌视频号）</strong>请先点左侧“朋友圈”再点回“视频号”（即关闭视频号页面后重新进入）或点右上角“独立窗口打开”；若微信刚升级到 4.2 且首次仍未接通，请<strong>右键右下角托盘退出微信后重开一次</strong>以清理旧缓存（仅需一次）。<strong>旧版独立窗口</strong>可在右上角菜单选择“刷新”。仅切换播放中的视频不能建立连接。</li>
-        <li><strong>自动接入并继续任务</strong>：重载页面后软件会自动持续检测，连接就绪后原任务自动继续；也可随时点击“立即检测”查看最新实时状态。</li>
-      </ol>
+      {litePage?<p className="collector-prompt-status">微信可以正常播放，但完整采集需要单独连接。要先查看作品，可停止等待，在微信打开目标博主的主页，再回到风沙。</p>:<ol>
+        <li><strong>打开微信官方视频号窗口。</strong>单条分享链接可通过网页登录识别，读取博主作品还需要电脑微信的视频号页面。</li>
+        <li><strong>如果已经打开，</strong>请关闭视频号页面后重新进入。微信 4.2 可切换到“朋友圈”再点回“视频号”，独立窗口可在右上角菜单选择“刷新”。</li>
+        {liteCache === 'in-use' && <li><strong>重新进入仍无响应时，</strong>请先保存微信中的工作，保持此窗口打开，再从托盘退出微信。当前网页缓存解除占用后将移至备份。看到“网页缓存已备份”再重开微信。</li>}
+      </ol>}
       <p className={`collector-prompt-status ${probeCount > 0 ? 'checked' : ''}`} role="status" aria-live="polite">{message || error || '等待期间已有结果保留；无需关闭代理软件或反复登录。'}</p>
       {collectedUnavailable && <p>{collectedUnavailable}</p>}
       <div className="collector-prompt-actions">
@@ -113,7 +120,7 @@ export default function CollectorConnectionPrompt({ connection, perform, onStop,
         {onUseCollected && <button className="button primary" disabled={!!acting || detecting || stopping} onClick={()=>performAction('use',onUseCollected)}>{acting==='use'?'正在使用已有内容…':collectedLabel||'直接使用已采集内容'}</button>}
         <button className="button" disabled={!!acting || detecting || stopping} onClick={()=>performAction('stop',onStop)}><Square size={16}/>{stopping||acting==='stop' ? '正在停止…' : '停止并保留已有结果'}</button>
       </div>
-      <small>当前播放哪个视频不影响识别，作者以下载器中粘贴的原链接为准。若等待超时，已读取清单保留；请先重新识别或继续读取，等连接提示出现后再重载视频号页面。</small>
+      <small>接入后自动继续，按原链接确认作者。等待超时会保留已读取清单，可重新识别或继续读取。</small>
     </section>
   </div>;
 }

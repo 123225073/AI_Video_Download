@@ -14,6 +14,7 @@ test('page adapter is delivered inline even when every external asset request fa
   fs.writeFileSync(path.join(bin,'collector','collector-content.js'),'window.adapterRan=true;');
   fs.writeFileSync(config,'inject:\n  globalScript: fengsha-content-old.js\n');
   const connection=new CollectorConnection({get:()=>null},bin,directory,()=>{});
+  connection.listenerReleased=async()=>false; // Exercise the service-state fallback without real sockets.
   let values={'inject.globalScript':path.join(directory,'fengsha-content-old.js'),'inject.contentScript':''};
   let stopped=false;
   connection.api=async(route,body)=>{
@@ -36,8 +37,42 @@ test('page adapter is delivered inline even when every external asset request fa
   assert.equal(page.window.__fengshaContentHash,connection.adapterFingerprint);
 });
 
+test('停止命令已成功且固定端口连续两次释放时，不再触发 Windows 证书库全量查询',async()=>{
+  const c=Object.create(CollectorConnection.prototype),events=[];
+  c.api=async route=>{events.push(route);return {};};
+  c.listenerReleased=async port=>{events.push(port);return true;};
+  await c.stopProxy();
+  assert.deepEqual(events,['/api/proxy/config','/api/service/stop',2023,2023]);
+});
+
+test('Windows 综合查询超时后必须确认端口连续两次拒绝连接，单次断开不能视为已恢复',async()=>{
+  const c=Object.create(CollectorConnection.prototype),events=[],released=[false,true,false,true,true];
+  c.api=async route=>{
+    events.push(route);
+    if(route==='/api/proxy/status')throw new DOMException('timeout','TimeoutError');
+    return {};
+  };
+  c.listenerReleased=async port=>{assert.equal(port,2023);return released.shift();};
+  await c.stopProxy();
+  assert.equal(released.length,0);
+  assert.deepEqual(events,['/api/proxy/config','/api/service/stop','/api/proxy/status','/api/proxy/status']);
+});
+
+test('恢复期间服务已退出时必须双重确认服务和代理全部关闭，不能忽略其他错误',async()=>{
+  const c=Object.create(CollectorConnection.prototype),ports=[];
+  c.api=async()=>{throw new TypeError('fetch failed',{cause:{code:'ECONNREFUSED'}});};
+  c.listenerReleased=async port=>{ports.push(port);return true;};
+  await c.stopProxy();
+  assert.deepEqual(ports,[2022,2023,2022,2023]);
+  c.listenerReleased=async port=>port===2022;
+  await assert.rejects(c.stopProxy(),/fetch failed/);
+  c.api=async()=>{throw new Error('unexpected');};
+  await assert.rejects(c.stopProxy(),/unexpected/);
+});
+
 test('stopping the proxy uses the service endpoint and waits for actual listener release',async()=>{
   const connection=Object.create(CollectorConnection.prototype),calls=[];let polls=0;
+  connection.listenerReleased=async()=>false;
   connection.api=async(route,body)=>{
     calls.push(route);
     if(route==='/api/proxy/config'){assert.equal(body.restart,false);assert.equal(body.values['proxy.enabled'],false);return {};}

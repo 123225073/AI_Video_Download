@@ -5,6 +5,7 @@ import Thumb from './Thumbnail.jsx';
 import { thumbnailUrl } from '../electron/thumbnail.js';
 import { creatorLoginPrompt, bilibiliCreatorSource, CREATOR_LOGIN_REQUIRED } from '../electron/creator-login.js';
 import CollectorConnectionPrompt from './CollectorConnectionPrompt.jsx';
+import WeChatProfilePanel from './WeChatProfilePanel.jsx';
 
 const STATUS = { identified: '博主已确认，待读取', 'needs-connection': '作者已识别 · 需连接采集服务', reading: '正在读取', partial: '清单尚未完整', limited: '已达到本次读取数量', complete: '已读取至平台返回的末页', interrupted: '读取中断，可继续', cancelled: '已停止，可继续', 'browser-end': '页面已到末页 · 覆盖范围待验证' };
 export default function CreatorPage({ onVideo,onTranscribe,state, record, setRecord, identifying, perform, safe, notify, back, accounts, settings, reidentify, done, error, source, setSource, identify, ensureCreatorLogin, onHistoryCleared }) {
@@ -32,6 +33,38 @@ export default function CreatorPage({ onVideo,onTranscribe,state, record, setRec
   const hasCreatorId = creator?.id != null && String(creator.id).trim().length > 0;
   const creatorConfirmed = hasCreatorId && creator?.identityStatus !== 'pending';
   const canRead = creatorConfirmed && creator?.supported;
+  const publicView=record?.wechatView&&!creator?.supported;
+  const canRestoreView=creator?.supported&&record.previewCreator&&!record.items.length&&!record.scanned&&!record.collectorPending?.length;
+  const isCurrent=useRef(record?.id);isCurrent.current=record?.id;
+  async function readWechatView(options) {
+    if(!(publicView||options.restore&&canRestoreView)||identifying||taskRunning.current||submitting)return false;
+    const id=record.id;
+    let applied=false;
+    taskRunning.current=true;stopped.current=false;setStopping(false);setActionError(null);setBusy(true);
+    try{
+      const next=await perform('creatorWechatView',id,options);
+      if(isCurrent.current===id&&!stopped.current){setRecord(next);applied=true;return true;}
+    }catch(e){if(isCurrent.current===id&&!stopped.current&&!options.automatic)setActionError(e.message);}
+    finally{
+      // The backend saves each page before moving to the next. Reflect the
+      // last saved page even when the final request was cancelled or failed.
+      if(!applied&&options.more&&isCurrent.current===id){
+        const saved=await perform('creatorLast').catch(()=>null);
+        if(saved?.id===id&&isCurrent.current===id)setRecord(saved);
+      }
+      taskRunning.current=false;setBusy(false);setStopping(false);
+    }
+    return false;
+  }
+  const onReturn=useRef(null);
+  onReturn.current=()=>{if(publicView&&!busy&&!identifying&&!submitting&&!clearDialog&&(!source||source.includes(record.source)))void readWechatView({automatic:true});};
+  useEffect(()=>{
+    if(!publicView)return;
+    let timer;
+    const focus=()=>{clearTimeout(timer);timer=setTimeout(()=>onReturn.current?.(),400);};
+    window.addEventListener('focus',focus);
+    return ()=>{clearTimeout(timer);window.removeEventListener('focus',focus);};
+  },[publicView,record?.id]);
   const waitingWeChat = state.collectorConnection?.phase === 'waiting' && state.collectorConnection.needsPage === true
     && !stopping && (identifying ? wechatSource : busy && creator?.platform === '视频号');
   useEffect(() => { if (identifying) { stopped.current = false; setStopping(false); } }, [identifying]);
@@ -76,8 +109,10 @@ export default function CreatorPage({ onVideo,onTranscribe,state, record, setRec
     {state.collectorConnection && ['preparing','trusting','waiting','restoring'].includes(state.collectorConnection.phase) && <div className="creator-notice"><LoaderCircle className="spin" size={17}/>{state.collectorConnection.label}</div>}
     {(error || actionError) && <div className="creator-notice unavailable"><CircleHelp size={18}/><span>{error || actionError}</span><button className="text-button" onClick={() => source?.includes('weixin.qq.com') ? settings() : accounts()}>检查连接与登录</button></div>}
     {identifying ? <section className="panel creator-loading"><LoaderCircle className="spin"/><h3>正在从原链接识别博主…</h3><p>{wechatSource ? state.collectorConnection?.phase === 'waiting' ? '请在微信中保持官方视频号窗口打开并刷新；连接成功后自动继续。' : '正在确认原链接作者；正在自动准备微信连接。' : '正在读取官方页面；出现登录或验证时，请在打开的官方窗口完成后重试。无需逐条播放视频。'}</p><button className="button" disabled={stopping} onClick={stop}><Square size={15}/>{stopping ? '正在停止…' : '停止识别'}</button></section> : !creator ? <section className="panel empty"><Users size={36}/><h3>读取博主的发布作品</h3><p>粘贴主页或任意作品的分享文案 → 识别博主 → 读取作品 → 勾选下载。无需逐条播放。</p>{wechatSource && <button className="button" onClick={settings}>视频号连接</button>}</section> : <>
-      <section className="panel creator-identity"><div className="creator-avatar">{creator.avatar?.startsWith('https://') ? <img src={thumbnailUrl(creator.avatar)} alt="" referrerPolicy="no-referrer" onError={e => e.currentTarget.style.display = 'none'}/> : null}<Users size={30}/></div><div className="creator-name"><span className="badge blue">采集对象 · {creator.platform}</span><h2>{creator.name}</h2><p>{hasCreatorId ? `作者 ID：${creator.id}${creatorConfirmed ? '' : ' · 身份待确认'}` : '作者 ID 尚未取得 · 作者待确认'}</p><p>{record.total != null ? `平台报告作品数：${record.total}（不等于本次读取数）` : '作品总数：尚未取得，读取后以平台返回为准'}</p>{creator.url && <button className="text-button" onClick={() => safe('openSource', creator.url)}><ExternalLink size={14}/>查看博主主页</button>}</div><div className="creator-login">{creator.platform === '视频号' ? <><span>作品读取与下载</span><strong>使用微信视频号连接</strong><small>无需元宝账号 · 按任务自动连接</small><button className="text-button" onClick={settings}>视频号连接设置</button></> : <><span>使用的登录账号</span><strong>{login ? login.name : creator.platform === 'B站' ? '请先登录 B站账号' : '未选择账号 · 尝试公开内容'}</strong><small>{login?.status || (creator.platform === 'B站' ? '浏览器登录不会自动共享' : '需要时请先登录')}</small><button className="text-button" onClick={() => accounts(creator.platform)}>管理平台账号</button></>}</div></section>
-      {(!creator.supported || creator.needsCollector) && creator.reason && <div className={`creator-notice ${creator.supported ? '' : 'unavailable'}`}><CircleHelp size={18}/><div><span>{creator.reason}</span>{creator.needsCollector && <div className="ai-actions"><button className="button" onClick={settings}>准备微信连接</button><button className="button" onClick={reidentify}>重新识别原链接</button><button className="text-button" onClick={back}>返回批量链接下载</button></div>}</div></div>}
+      <section className="panel creator-identity"><div className="creator-avatar">{creator.avatar?.startsWith('https://') ? <img src={thumbnailUrl(creator.avatar)} alt="" referrerPolicy="no-referrer" onError={e => e.currentTarget.style.display = 'none'}/> : null}<Users size={30}/></div><div className="creator-name"><span className="badge blue">采集对象 · {creator.platform}</span><h2>{creator.name}</h2><p>{publicView && record.wechatView.creatorId ? '微信主页标识已读取' : hasCreatorId ? `作者 ID：${creator.id}${creatorConfirmed ? '' : ' · 身份待确认'}` : '作者 ID 尚未取得 · 作者待确认'}</p><p>{publicView?'以微信中当前加载的公开作品为准':record.total != null ? `平台报告作品数：${record.total}（不等于本次读取数）` : '作品总数：尚未取得，读取后以平台返回为准'}</p>{creator.url && <button className="text-button" onClick={() => safe('openSource', creator.url)}><ExternalLink size={14}/>查看博主主页</button>}</div><div className="creator-login">{creator.platform === '视频号' ? <><span>作品读取与下载</span><strong>{publicView?'微信主页清单':'使用微信视频号连接'}</strong><small>{publicView?'返回风沙时自动更新':'无需元宝账号 · 按任务自动连接'}</small><button className="text-button" onClick={settings}>视频号连接设置</button></> : <><span>使用的登录账号</span><strong>{login ? login.name : creator.platform === 'B站' ? '请先登录 B站账号' : '未选择账号 · 尝试公开内容'}</strong><small>{login?.status || (creator.platform === 'B站' ? '浏览器登录不会自动共享' : '需要时请先登录')}</small><button className="text-button" onClick={() => accounts(creator.platform)}>管理平台账号</button></>}</div></section>
+      {publicView&&<WeChatProfilePanel key={record.id} {...{record,busy,submitting,setSubmitting,stop,settings,perform,notify,done,safe}} media={state.media} read={readWechatView}/>}
+      {canRestoreView&&<button className="button" disabled={busy||submitting} onClick={()=>readWechatView({restore:true})}><ArrowLeft size={16}/>返回微信主页清单</button>}
+      {!publicView&&(!creator.supported || creator.needsCollector) && creator.reason && <div className={`creator-notice ${creator.supported ? '' : 'unavailable'}`}><CircleHelp size={18}/><div><span>{creator.reason}</span>{creator.needsCollector && <div className="ai-actions"><button className="button" onClick={settings}>准备微信连接</button><button className="button" onClick={reidentify}>重新识别原链接</button><button className="text-button" onClick={back}>返回批量链接下载</button></div>}</div></div>}
       {(creator.supported || items.length > 0) && <><section className="panel creator-range"><div className="section-title"><h2><CalendarDays size={20}/>读取作品</h2><span className="hint">作品发布时间，非下载时间</span></div><div className="creator-filter-grid">
         <label>发布时间<select aria-label="作品发布时间" disabled={busy} value={filters.period} onChange={e => update('period', e.target.value)}><option value="all">全部可访问作品</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option><option value="90">最近 90 天</option><option value="custom">自定义日期</option></select></label>
         <label>读取数量<select aria-label="作品读取数量" disabled={busy} value={['50', '100', 'all'].includes(filters.limit) ? filters.limit : 'custom'} onChange={e => update('limit', e.target.value === 'custom' ? '200' : e.target.value)}><option value="50">最近 50 条（按平台顺序）</option><option value="100">最近 100 条（按平台顺序）</option><option value="custom">自定义条数</option><option value="all">持续读取至平台末页</option></select></label>

@@ -94,3 +94,42 @@ test('非 Clash 分流（系统代理）模式绝不保活，任务结束后立�
   assert.equal(conn.status().keepAliveActive, false);
   assert.equal(events.filter(e => e === 'restore').length, 1);
 });
+
+test('闲置后组件已经退出，重新验证并准备组件，再读取同一博主的作品', async () => {
+  const {conn,events,setOnline} = makeFixture({keepAliveMs:60000});
+  await conn.withConnection(null,async()=>{},['detail']);
+  setOnline(false);
+  const prepare=conn.prepare;
+  conn.prepare=async()=>{events.push('reprepare');await prepare();setOnline(true);};
+  await conn.withConnection(null,async()=>events.push('creator'),['creatorFeeds']);
+  assert.deepEqual(events.filter(x=>['apply','restore','reprepare','creator'].includes(x)),['apply','restore','reprepare','apply','creator']);
+  await conn.close();
+});
+
+test('闲置探测期间加入的第二个操作不会借用已失效的连接，也不会重复建立连接',async()=>{
+  const {conn,events} = makeFixture({keepAliveMs:60000});
+  await conn.withConnection(null,async()=>{},['detail']);
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  let first=true;
+  conn.online=async()=>{if(!first)return true;first=false;return gate;};
+  const pending=conn.withConnection(null,async()=>events.push('one'),['detail']);
+  const joining=conn.withConnection(null,async()=>events.push('two'),['detail']);
+  await new Promise(resolve=>setImmediate(resolve));
+  const premature=events.includes('two');
+  release(false);
+  await Promise.all([pending,joining]);
+  assert.equal(premature,false);
+  assert.equal(events.filter(x=>x==='apply').length,2);
+  assert.equal(events.filter(x=>x==='restore').length,1);
+  await conn.close();
+});
+
+test('后台任务遇到失效保活只恢复原连接，不启动组件或打开微信',async()=>{
+  const {conn,events,setOnline}=makeFixture({keepAliveMs:60000});
+  await conn.withConnection(null,async()=>{},['detail']);
+  setOnline(false);
+  conn.prepare=async()=>assert.fail('后台不得重新准备组件');
+  await assert.rejects(conn.withConnection(null,async()=>assert.fail('不应运行'),['detail'],{quiet:true}),/WECHAT_CONNECT_REQUIRED/);
+  assert.deepEqual(events.filter(x=>x==='apply'||x==='restore'),['apply','restore']);
+});

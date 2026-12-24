@@ -28,3 +28,16 @@ test('原生助手验证独立微信网页进程归属，并区分空查询与�
  const result=JSON.parse(execFileSync(path.resolve('bin/collector/wechat-window-helper.exe'),['self-test'],{windowsHide:true,encoding:'utf8',timeout:5000}));
  assert.equal(result.ok,true);assert.equal(result.standaloneWindowChecks,4);assert.equal(result.documentQueryChecks,3);
 });
+test('微信内嵌视频号不当作旧版可刷新页面，识别新版不导出地址',async()=>{
+ const w=helper({ok:true,status:'liteapp',matched:0,refreshAttempted:false,refreshed:false,unknown:'NEVER_EXPORT'});
+ const result=await w.inspect();assert.equal(result.status,'liteapp');assert.equal(result.refreshed,false);assert.equal(result.unknown,undefined);
+});
+test('只读主页仅接受给定作者的官方公开资料，屏蔽页面参数并拒绝歧义或无效 ID',async()=>{
+ const profile={ok:true,action:'profile',matched:1,status:'profile',name:'示例',creatorId:'wx_example@finder',cards:['封面 01:21 推荐 99 标题'],secret:'NEVER_EXPORT'};
+ let input,args;const w=new WeChatWindowHelper('fixture-bin',{platform:'win32',exists:()=>true,execute:(_,a,o,done)=>{args=a;return {stdin:{on(){},end(value){input=value;done(null,JSON.stringify(profile));}}};}});
+ const result=await w.profile('示例');assert.deepEqual(args,['profile']);assert.equal(input.trim(),'示例');assert.equal(result.creatorId,profile.creatorId);assert.deepEqual(result.cards,profile.cards);assert.ok(!JSON.stringify(result).includes('NEVER_EXPORT'));
+ for(const patch of [{name:'其他作者'},{matched:2},{creatorId:'shared_author_1'},{creatorId:'id@finder?query'},{cards:['不是作品']},{cards:Array(501).fill('封面 01:00 测试')},{refreshed:true}]){
+   const r=await helper({...profile,...patch}).profile('示例');assert.equal(r.status,'invalid-result');assert.equal(r.cards,undefined);
+ }
+ for(const invalid of ['','未知作者','http://example.org','A\nB','A'.repeat(129)])assert.equal((await w.profile(invalid)).status,'invalid-author');
+});

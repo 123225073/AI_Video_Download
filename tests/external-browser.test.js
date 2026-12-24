@@ -79,6 +79,34 @@ test('Chrome 冷启动只重试明确未创建的隐藏页，不激活或打开�
  await tab.show();assert.equal(Socket.instances.at(-1).commands.some(c=>c.method==='Target.activateTarget'),false);
  await browser.close();
 });
+test('视频号在没有首个页面的专用 Chrome 中初始化一次空白页，业务页面始终隐藏',async()=>{
+ let frames=0;
+ class EmptySocket extends Socket{
+  send(raw){
+   const cmd=JSON.parse(raw);
+   if(cmd.method==='Target.createTarget'&&cmd.params.hidden&&!frames){
+     queueMicrotask(()=>this.message({id:cmd.id,error:{message:'Hidden target can be created only when remote debugging is enabled'}}));return;
+   }
+   if(cmd.method==='Target.createTarget'&&!cmd.params.hidden)frames++;
+   if(cmd.method==='Browser.getWindowForTarget'){queueMicrotask(()=>this.message({id:cmd.id,result:{bounds:{windowState:'minimized'}}}));return;}
+   super.send(raw);
+  }
+ }
+ const status=async()=>({available:true,mode:'managed',socketURL:'ws://127.0.0.1:10000/devtools/browser/test'});
+ const browser=new ExternalBrowser({managed:{ensure:status,status,cancelPending(){}},WebSocketImpl:EmptySocket,timeoutMs:200,connectTimeoutMs:200});
+ try {
+   const first=await browser.open('https://yuanbao.tencent.com/',{platform:'视频号',hidden:true});
+   const socket=Socket.instances.at(-1);await first.close();
+   const second=await browser.open('https://channels.weixin.qq.com/',{platform:'视频号',hidden:true});
+   assert.equal(second.hidden,true);await second.close();
+   const created=socket.commands.filter(c=>c.method==='Target.createTarget');
+   assert.equal(frames,1);assert.deepEqual(created[0].params,{url:'about:blank',newWindow:true,windowState:'minimized',background:true});
+   assert.ok(created.slice(1).every(c=>c.params.hidden===true));assert.equal(socket.commands.some(c=>c.method==='Target.activateTarget'),false);
+   assert.deepEqual(socket.commands.filter(c=>c.method==='Page.navigate').map(c=>c.params.url),['https://yuanbao.tencent.com/','https://channels.weixin.qq.com/']);
+   await browser.close();
+   assert.deepEqual(socket.commands.filter(c=>c.method==='Target.closeTarget').map(c=>c.params.targetId).sort(),['own-1','own-2','own-3','own-4']);
+ }finally{await browser.close();}
+});
 test('YouTube 首页检测只在独立无窗口进程使用普通后台页面，不启用网络监听或抢焦点',async()=>{
  const managed={ensure:async()=>({available:true,headless:true,socketURL:'ws://127.0.0.1:10000/devtools/browser/test'}),cancelPending(){}};
  const browser=new ExternalBrowser({managed,WebSocketImpl:Socket,timeoutMs:100,connectTimeoutMs:100});
