@@ -236,7 +236,7 @@ function App() {
     try {
       return await call(name, ...args);
     } catch (e) {
-      if (!['openExternalLogin','completeAccount','creatorWechatView','creatorIdentify'].includes(name)) notify(e.message, true);
+      if (!['openExternalLogin','completeAccount','creatorWechatView','creatorWechatCheck','creatorIdentify'].includes(name)) notify(e.message, true);
       throw e;
     }
   };

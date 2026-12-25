@@ -30,11 +30,21 @@ test('作者页微信连接：真实 React 离线交互', { timeout: 120000 }, a
         collectorConnection:options.connection||{phase:'idle',needsPage:false}});
       const [error,setError]=useState(null);
       const [source,setSource]=useState(options.source||'https://channels.weixin.qq.com/fixture');
+      window.replaceCreator=value=>flushSync(()=>setRecord(value));
       window.patchConnection=value=>flushSync(()=>setState(old=>({...old,collectorConnection:value})));
       window.endIdentify=value=>flushSync(()=>{setIdentifying(false);setError(value);});
       async function perform(method,...args){
         if(!window.apiNames.includes(method))throw Error('Not exported by preload: '+method);
         window.calls.push({method,args});
+        if(method==='creatorWechatCheck'){
+          if(window.holdCheck)await new Promise(resolve=>window.finishCheck=resolve);
+          return options.report||{status:'profile',count:4,message:'主页可用'};
+        }
+        if(method==='creatorWechatView'){
+          if(window.holdGrid)await new Promise(resolve=>window.finishGrid=resolve);
+          return {...record,viewNote:'界面测试同步完成'};
+        }
+        if(method==='creatorLast')return record;
         if(method==='windowAction')return true;
         if(method==='collectorOpenPage')return {attempted:true};
         if(method==='collectorStatus'){
@@ -67,6 +77,8 @@ test('作者页微信连接：真实 React 离线交互', { timeout: 120000 }, a
       window.calls=[];window.notices=[];window.identifyCalls=0;window.cancelled=false;
       window.releasePage=null;window.releaseProbe=null;window.holdProbe=false;window.failProbe=false;
       window.failPage=false;window.failClear=false;
+      window.holdCheck=Boolean(options.holdCheck);window.finishCheck=null;
+      window.holdGrid=Boolean(options.holdGrid);window.finishGrid=null;
       window.failCancel=false;
       window.probeResult={phase:'waiting',needsPage:true,ready:true,connected:false};
       window.fengsha=Object.fromEntries(window.apiNames.map(name=>[name,()=>{}]));
@@ -257,6 +269,62 @@ test('作者页微信连接：真实 React 离线交互', { timeout: 120000 }, a
     assert.equal(await page.getByRole('dialog').count(),0);
     await mount({identifying:true,record:null,connection:{...waiting,needsPage:false}});
     assert.equal(await page.getByRole('dialog').count(),0);
+  });
+  const grid=(id='one',name='博主甲')=>({
+    id,source:id==='one'?'https://channels.weixin.qq.com/fixture':'https://weixin.qq.com/sph/OTHER_TEST_TWO',items:[],scanned:0,
+    creator:{name,platform:'视频号',supported:false,accountId:'active'},
+    wechatView:{name,creatorId:id+'@finder',status:'matched',positions:[],links:[],original:-1,
+      loadedCount:1,retainedCount:1,cards:['测试视频第一集','测试视频第二集'].map(title=>({duration:20,title}))},
+  });
+  const first=page.getByRole('checkbox',{name:'选择 测试视频第一集'});
+  await t.test('后台检查不会锁住筛选和勾选，返回更多作品时仍保留用户选择',async()=>{
+    await mount({record:grid(),holdCheck:true});
+    await page.waitForFunction(()=>!!window.finishCheck);
+    await first.check();
+    await page.getByRole('searchbox',{name:'筛选微信作品'}).fill('第一集');
+    await page.evaluate(()=>window.finishCheck());
+    await page.getByText('当前加载 4 条').waitFor();
+    assert.equal(await first.isChecked(),true);
+    assert.match(await page.locator('.wx-check').innerText(),/另保留 1 条历史作品/);
+    assert.deepEqual((await calls()).map(c=>c.method),['creatorWechatCheck']);
+  });
+  await t.test('切换博主隔离旧请求和勾选，不会把同标题当作同一作品',async()=>{
+    await mount({record:grid(),holdCheck:true});
+    await page.waitForFunction(()=>!!window.finishCheck);
+    await first.check();
+    const input=page.getByRole('textbox',{name:'博主链接',exact:true});
+    await input.fill(grid('two').source);
+    await page.evaluate(next=>{
+      window.holdCheck=false;
+      window.replaceCreator(next);
+      window.finishCheck();
+    },grid('two','博主乙'));
+    await page.getByRole('heading',{name:'博主乙'}).waitFor();
+    assert.equal(await input.inputValue(),grid('two').source);
+    assert.equal(await first.isChecked(),false);
+    await page.getByText('界面测试同步完成').waitFor();
+    const operations=(await calls()).filter(x=>x.method==='creatorWechatView');
+    assert.deepEqual(operations.map(op=>op.args),[['two',{automatic:true}]]);
+  });
+  await t.test('微信异常可手动检查，诊断不发起读取或切换连接',async()=>{
+    await mount({record:grid(),report:{status:'minimized',version:'4.2',updated:true,message:'请先展开微信窗口'}});
+    await page.getByText('请先展开微信窗口').waitFor();
+    assert.match(await page.locator('.wx-check').innerText(),/版本已变化/);
+    await button('检查兼容性').click();
+    await waitCalls(2);
+    assert.deepEqual((await calls()).map(c=>c.method),['creatorWechatCheck','creatorWechatCheck']);
+  });
+  await t.test('连续读取单独启用，停止后允许继续且清单不丢失',async()=>{
+    await mount({record:grid(),holdGrid:true});
+    await button('连续读取').click();
+    await page.waitForFunction(()=>!!window.finishGrid);
+    await button('停止读取').click();
+    await page.evaluate(()=>window.finishGrid());
+    await page.getByText(/已停止翻页/).waitFor();
+    assert.equal(await button('读取更多').isEnabled(),true);
+    assert.equal(await first.isEnabled(),true);
+    const ops=(await calls()).filter(c=>c.method==='creatorWechatView');
+    assert.deepEqual(ops.map(c=>c.args),[['one',{more:true,untilEnd:true}]]);
   });
   assert.deepEqual(errors,[]);
 });

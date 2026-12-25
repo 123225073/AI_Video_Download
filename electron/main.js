@@ -24,6 +24,7 @@ import { Transcriptions, transcriptionUrl } from './transcription.js';
 import { createMediaProtocolHandler } from './transcript-media.js';
 import { WeChatCreators } from './wechat-creators.js';
 import {openWeChatChannels} from './wechat-page.js';
+import {createWechatChecks} from './wechat-compatibility.js';
 import {WeChatWindowHelper} from './wechat-window-helper.js';
 import {prepareLiteAppSdkCache} from './wechat-liteapp-cache.js';
 import { CollectorConnection } from './collector-connection.js';
@@ -439,9 +440,14 @@ else {
   };
   handle('parse', (text, limit, connect) => parseLinks(text, limit, connect !== true, true));
   handle('stop-parse', () => { desktopParse?.abort(); });
-  handle('enqueue', (items, options) => queue.enqueue(items, options));
+  handle('enqueue', (items, options) => {
+    if(options?.wechatProfile!==undefined)items=creators.wechatDownloads(options.wechatProfile,items);
+    return queue.enqueue(items, options);
+  });
   handle('remove-records',(kind,ids)=>queue.removeRecords(kind,ids));
   handle('creator-identify', text => { searchNotBusy(); if (parseProgress) throw new Error('正在识别视频，请等待当前识别结束'); const urls = linksFromText(text); if (urls.length !== 1) throw new Error('识别博主时请粘贴一个视频或博主主页链接'); return creators.identify(urls[0],{desktop:true}); });
+  const wechatChecks=createWechatChecks(store,()=>collectorConnection.windowHelper);
+  handle('creator-wechat-check',id=>wechatChecks.check(id));
   handle('creator-wechat-view', (id,options) => {
     searchNotBusy();
     if(parseProgress)throw Error('请等待当前识别结束');
@@ -595,6 +601,7 @@ else {
     exitWaitingFor = null;
     closing = true;
     if (!retry) {
+      wechatChecks.close();
       updater.close();
       accounts.stopLoginWatches();
       clearTimeout(changedTimer);

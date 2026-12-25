@@ -42,19 +42,46 @@ export function profileView(raw, item, previous = null, select = false) {
       (previous?.creatorId && previous.creatorId !== raw.creatorId)) return {...empty,status:'mismatch'};
   const cards = raw.cards.map(parseProfileCard).filter(Boolean);
   if (!cards.length) return {...empty,status:'waiting'};
-  const view = {...empty,name:raw.name,creatorId:raw.creatorId,cards};
-  const original = matchShare(view,item);
-  const selected = previous?.creatorId === raw.creatorId && (select || previous?.selected === true);
-  if (!expected && original < 0 && !selected) {
-    return {...view,cards:[],count:cards.length,status:'candidate'};
+  return resumeProfile({...empty,name:raw.name,creatorId:raw.creatorId,cards},item,previous,select);
+}
+
+// Treat captions as a multiset, never as video IDs. A reordered page may
+// have new posts at the top and fewer older posts at the bottom. Preserve
+// repeated titles so an ambiguous card cannot become eligible by merging.
+function combineCards(live, saved) {
+  const key = card => JSON.stringify([card.title,card.duration]);
+  const counts = new Map(), retained = [];
+  for (const card of live) counts.set(key(card),(counts.get(key(card))||0)+1);
+  for (const card of saved) {
+    const id=key(card), count=counts.get(id)||0;
+    if (count) counts.set(id,count-1);
+    else retained.push(card);
   }
+  // Keep a longer checkpoint in its original order on a simple short read.
+  // Never evict a saved post just because this session reached the UI cap.
+  const overflow=live.length+retained.length>500;
+  const cards=overflow || (live.length<saved.length && live.length+retained.length===saved.length)
+    ? saved : [...live,...retained];
+  return {cards,loadedCount:live.length,retainedCount:retained.length,overflow};
+}
+
+export function resumeProfile(view,item,previous,select=false) {
+  const same=previous?.creatorId===view.creatorId&&previous?.name===view.name;
+  const confirmed=same && (select || previous?.selected===true);
+  const prior=same&&Array.isArray(previous?.cards)&&previous.cards.every(c=>typeof c?.title==='string'&&Number.isSafeInteger(c.duration)&&c.duration>0)
+    ? previous.cards : [];
+  const joined={...view,...combineCards(view.cards,prior)};
+  const original=matchShare(joined,item);
+  const expected=wechatCreatorId(item.creatorId);
+  if (!expected && original<0 && !confirmed)
+    return {name:view.name,creatorId:view.creatorId,cards:[],links:[],positions:[],original:-1,count:view.cards.length,status:'candidate'};
   // A title match is only evidence for a read-only preview. Never promote a
   // nickname or title into the original video's verified creator ID.
-  view.status = expected ? 'verified' : original >= 0 ? 'matched' : 'selected';
-  view.selected = selected;
-  if (selected && (select || previous.confirmedProfileId === raw.creatorId)) view.confirmedProfileId = raw.creatorId;
-  view.original = original;
-  return relinkProfile(view,item,previous?.links);
+  joined.status=expected?'verified':original>=0?'matched':'selected';
+  joined.selected=confirmed;
+  if(confirmed && (select || previous.confirmedProfileId===view.creatorId)) joined.confirmedProfileId=view.creatorId;
+  joined.original=original;
+  return relinkProfile(joined,item,same?previous?.links:[]);
 }
 
 export function relinkProfile(view,item,priorLinks=[]) {

@@ -31,7 +31,8 @@ public static partial class FengshaWeChatWindow {
   static bool UnsupportedDocumentOwner=false;
   static bool DocumentQueryFailed=false;
   static readonly List<Candidate> Previews=new List<Candidate>();
-  static bool LiteAppFound=false,FeedVisible=false,WindowMinimized=false;
+  static bool LiteAppFound=false,FeedVisible=false,WindowMinimized=false,HomeVisible=false;
+  static string ClientVersion=null;
   sealed class ProcessMetadata { public uint Id;public uint Parent;public string Path;public DateTime Created; }
   [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct ProcessEntry {public uint Size;public uint Usage;public uint Id;public UIntPtr Heap;public uint Module;public uint Threads;public uint Parent;public int Priority;public uint Flags;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string Exe;}
   [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags,uint process);
@@ -169,6 +170,29 @@ public static partial class FengshaWeChatWindow {
     if(LiteDocument(value,false,out ignored))LiteAppFound=true;
     return OfficialDocument(value,out path);
   }
+  // A standalone WMPF window can expose the current Channels page's title
+  // instead of the generic WeChat caption. Author-only titles are allowed
+  // exclusively on the verified child runtime, never on chat windows.
+  static bool BrowserTitle(string title,string author,bool standalone){
+    if(title=="微信"||title=="视频号")return true;
+    if(String.IsNullOrEmpty(author))return false;
+    return title=="微信视频号"||title==author+" - 视频号"||title==author+" - 微信视频号"||
+      (standalone&&title==author);
+  }
+  static string SignedVersion(List<ProcessMetadata> roots){
+    if(roots.Count==0)return null;
+    string version=null;
+    try{
+      foreach(var root in roots){
+        var info=FileVersionInfo.GetVersionInfo(root.Path);
+        if(info.FileMajorPart<=0)return null;
+        var value=new Version(info.FileMajorPart,info.FileMinorPart,info.FileBuildPart,info.FilePrivatePart).ToString();
+        if(version!=null&&version!=value)return null;
+        version=value;
+      }
+    }catch(Exception){return null;}
+    return version;
+  }
   static bool ProfileDocument(AutomationElement doc,string author,out string id) {
     id=null;
     return doc.Current.ControlType==ControlType.Document&&doc.Current.Name==author&&doc.Current.AutomationId=="RootWebArea"&&LiteDocument(DocumentValue(doc),true,out id);
@@ -197,6 +221,15 @@ public static partial class FengshaWeChatWindow {
     int best=ChooseProfile(ids,windows,owners,scores);
     return best<0?null:matches[best];
   }
+  // A wrapping caption may contain newlines, a full-width separator, or
+  // non-breaking spaces. Only normalize the cover prefix and whitespace;
+  // keep the title and all counters in the identity used at click time.
+  static string CardLabel(string value){
+    if(String.IsNullOrEmpty(value)||value.Length>512||!value.StartsWith("封面",StringComparison.Ordinal))return null;
+    string label=Regex.Replace(Caption(value),@"\A封面[：，:]\s*","封面 ");
+    if(Regex.IsMatch(label,@"[\x00-\x1f]"))return null;
+    return Regex.IsMatch(label,@"\A封面 (?:[0-9]{1,2}:)?[0-9]{1,2}:[0-5][0-9] .+\z")?label:null;
+  }
   static object Profile(Candidate target,string author,string expected) {
     string id;
     if(!Owned(target.Window,target.Process)||!DocumentOwner(target.Process,target.Document.Current.ProcessId)||!ProfileDocument(target.Document,author,out id)||id!=target.Path)return new {ok=false,status="changed"};
@@ -205,8 +238,8 @@ public static partial class FengshaWeChatWindow {
     var filter=new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),new PropertyCondition(AutomationElement.ProcessIdProperty,process));
     AutomationElement last=null;
     foreach(AutomationElement button in target.Document.FindAll(TreeScope.Descendants,filter)){
-      string name=button.Current.Name;
-      if(name!=null&&name.Length<=512&&Regex.IsMatch(name,@"\A封面\s+(?:[0-9]{1,2}:)?[0-9]{1,2}:[0-9]{2}\s")){
+      string name=CardLabel(button.Current.Name);
+      if(name!=null){
         cards.Add(name);last=button;
       }
       if(cards.Count>=500)break;
@@ -218,28 +251,39 @@ public static partial class FengshaWeChatWindow {
       object pattern;
       if(last==null||cards.Count>=500||!IsWindowVisible(target.Window)||IsIconic(target.Window)||target.Document.Current.IsOffscreen||
          !last.TryGetCurrentPattern(ScrollItemPattern.Pattern,out pattern))return new {ok=false,status="scroll-unavailable"};
-      if(!ProfileDocument(target.Document,author,out id)||id!=expected||last.Current.ProcessId!=process||last.Current.Name!=cards[cards.Count-1])return new {ok=false,status="changed"};
+      if(!ProfileDocument(target.Document,author,out id)||id!=expected||last.Current.ProcessId!=process||CardLabel(last.Current.Name)!=cards[cards.Count-1])return new {ok=false,status="changed"};
       ((ScrollItemPattern)pattern).ScrollIntoView();
       return new {ok=true,action="profile-next",status="scrolled",matched=1};
     }
-    return new {ok=true,action="profile",status="profile",matched=1,name=author,creatorId=id,cards=cards};
+    return new {ok=true,action="profile",status="profile",matched=1,name=author,creatorId=id,cards=cards,pageKind="profile",clientVersion=ClientVersion};
   }
   static List<Candidate> Candidates(out int documentCount,string author=null) {
     var found=new List<Candidate>();int observed=0;
     Stage="process-filter";var allowedProcesses=new HashSet<uint>();var roots=new List<ProcessMetadata>();
     foreach(var name in new[]{"Weixin","WeChat","WeChatAppEx"})foreach(var item in Process.GetProcessesByName(name))using(item){try{allowedProcesses.Add((uint)item.Id);if(WeChatProcess(name)){var metadata=Metadata((uint)item.Id);if(RegisteredRoot(metadata))roots.Add(metadata);}}catch(InvalidOperationException){}}
+    ClientVersion=SignedVersion(roots);
     EnumWindows((window,parameter)=>{
-      Stage="window-filter";uint process;GetWindowThreadProcessId(window,out process);int titleLen=GetWindowTextLength(window);if(!allowedProcesses.Contains(process)||(titleLen!=2&&titleLen!=3))return true;
-      var caption=new StringBuilder(8);GetWindowText(window,caption,caption.Capacity);string title=caption.ToString();if(title!="微信"&&title!="视频号")return true;
+      Stage="window-filter";uint process;GetWindowThreadProcessId(window,out process);
+      if(!allowedProcesses.Contains(process))return true;
+      int titleLen=GetWindowTextLength(window);
+      if(titleLen!=2&&titleLen!=3&&(author==null||
+          (titleLen!=5&&titleLen!=author.Length&&titleLen!=author.Length+6&&titleLen!=author.Length+8)))return true;
+      var caption=new StringBuilder(titleLen+1);
+      if(GetWindowText(window,caption,caption.Capacity)!=titleLen)return true;
+      string title=caption.ToString();
+      if(!BrowserTitle(title,author,true))return true;
       // Modern WeChat hosts browser windows in its signed WMPF child process.
       // Establish ancestry before requesting any UI from that window.
-      var ownerRoot=WindowRoot(Metadata(process),roots,Metadata,TencentSigned);if(ownerRoot==null)return true;process=ownerRoot.Id;
+      var ownerRoot=WindowRoot(Metadata(process),roots,Metadata,TencentSigned);if(ownerRoot==null)return true;
+      bool standalone=ownerRoot.Id!=process;
+      if(!BrowserTitle(title,author,standalone))return true;
+      process=ownerRoot.Id;
       if(!Owned(window,process))return true;
       try {
         Stage="window-properties";
         if(author!=null && IsIconic(window)){WindowMinimized=true;return true;}
         var root=AutomationElement.FromHandle(window);
-        if(root.Current.Name!="微信"&&root.Current.Name!="视频号")return true;
+        if(!BrowserTitle(root.Current.Name,author,standalone))return true;
         // Request only the exact public Channels document from the provider.
         // No structural walk, control-list enumeration, other names, text or
         // inaccessible/private UI descendants are returned to this client.
@@ -251,11 +295,13 @@ public static partial class FengshaWeChatWindow {
         foreach(AutomationElement doc in documents){
           string path;
           if(!DocumentOwner(process,doc.Current.ProcessId)){UnsupportedDocumentOwner=true;continue;}
-          if(author!=null && doc.Current.Name=="视频号" && !doc.Current.IsOffscreen) {
+          if(author!=null&&(doc.Current.IsOffscreen||!doc.Current.IsEnabled||!IsWindowVisible(window)))continue;
+          if(doc.Current.Name=="视频号"&&!doc.Current.IsOffscreen) {
             string value=DocumentValue(doc),ignored;
             if(LiteDocument(value,false,out ignored)){
               LiteAppFound=true;
               string page=new Uri(value).AbsolutePath.TrimEnd('/');
+              if(page.EndsWith("/home",StringComparison.Ordinal))HomeVisible=true;
               if(page.EndsWith("/feed",StringComparison.Ordinal)||page.EndsWith("/detail",StringComparison.Ordinal)){
                 FeedVisible=true;
                 Previews.Add(new Candidate{Window=window,Process=process,Root=root,Document=doc});
@@ -349,13 +395,21 @@ public static partial class FengshaWeChatWindow {
       }
     }
     int documentCount;var candidates=Candidates(out documentCount,author);var report=new Dictionary<string,object>{{"ok",true},{"action",action},{"matched",candidates.Count},{"candidateDocuments",documentCount},{"nodesVisited",NodesVisited},{"refreshAttempted",false},{"refreshed",false}};
+    if(ClientVersion!=null)report["clientVersion"]=ClientVersion;
     if(UnsupportedDocumentOwner){report["status"]="unsupported-document-owner";return report;}
     if(author!=null&&DocumentQueryFailed){report["status"]="unsupported-document-query";return report;}
-    if(action=="profile-open"){
-      if(candidates.Count==0&&Previews.Count==1&&OpenAuthorGrid(Previews[0],author))
+    // A public compact grid is still a /feed page. Never invoke a control
+    // on passive detection, or when more than one visible preview matches.
+    if(candidates.Count==0&&FeedVisible&&author!=null&&(action=="profile"||action=="profile-open")){
+      bool ambiguous;
+      var preview=UniquePreview(author,out ambiguous);
+      if(ambiguous){report["status"]="ambiguous";return report;}
+      report["pageKind"]=preview!=null?"preview":"player";
+      if(action=="profile-open"&&preview!=null&&OpenAuthorGrid(preview,author))
         return new {ok=true,action=action,status="opened",matched=1};
-      return new {ok=false,status="changed",matched=0};
     }
+    if(action=="profile-open")return new {ok=false,status="changed",matched=0};
+    if(candidates.Count==0&&HomeVisible&&!FeedVisible)report["pageKind"]="home";
     if(candidates.Count==0&&author!=null&&FeedVisible){report["status"]="feed";return report;}
     if(candidates.Count==0&&author!=null&&WindowMinimized&&!LiteAppFound&&documentCount==0){report["status"]="minimized";return report;}
     if(candidates.Count==0&&LiteAppFound){report["status"]="liteapp";return report;}
@@ -404,9 +458,18 @@ public static partial class FengshaWeChatWindow {
     passed&=WindowRoot(child,new[]{root},lookup,path=>false)==null;
     passed&=WindowRoot(new ProcessMetadata{Id=3,Parent=1,Path=@"C:\Other\WeChatAppEx.exe",Created=child.Created},new[]{root},lookup,path=>true)==null;
     passed&=MissingDocumentStatus(0,false)=="not-found"&&MissingDocumentStatus(0,true)=="unsupported-document-query"&&MissingDocumentStatus(1,false)=="unsupported-document-url";
+    passed&=PreviewEligibility(1,2)&&PreviewEligibility(1,25)&&!PreviewEligibility(0,2)&&!PreviewEligibility(2,4)&&!PreviewEligibility(1,1);
+    passed&=BrowserTitle("视频号",null,false)&&BrowserTitle("微信",null,false)&&BrowserTitle("微信视频号","示例",false);
+    passed&=BrowserTitle("示例","示例",true)&&BrowserTitle("示例 - 视频号","示例",true);
+    passed&=!BrowserTitle("示例","示例",false)&&!BrowserTitle("示例二","示例",true)&&!BrowserTitle("示例",null,true);
+    passed&=!BrowserTitle("示例 - 视频号助手","示例",true)&&!BrowserTitle("示例 - 微信","示例",true);
     var ids=new[]{"a@finder","a@finder"};var windows=new[]{new IntPtr(1),new IntPtr(1)};var owners=new uint[]{2,2};
     passed&=AuthorButton("公开博主 已认证 3个朋友关注","公开博主")&&AuthorButton("公开博主","公开博主");
     passed&=!AuthorButton("公开博主二号 已认证","公开博主")&&!AuthorButton("公开博主 关注","公开博主")&&!AuthorButton("昵称","昵.*");
+    passed&=AuthorButton("公开博主 已认证 1.2万位朋友关注","公开博主")&&!AuthorButton("公开博主 取消关注","公开博主");
+    passed&=CardLabel("封面 00:50 推荐 12 置顶 完整标题")=="封面 00:50 推荐 12 置顶 完整标题";
+    passed&=CardLabel("封面：01:03:24\n推荐 2\u00a0这是完整标题")=="封面 01:03:24 推荐 2 这是完整标题";
+    passed&=CardLabel("封面 01:90 测试")==null&&CardLabel("发送 00:07 测试")==null&&CardLabel("封面 00:08 假\0标题")==null;
     passed&=ChooseProfile(ids,windows,owners,new[]{30,1000})==1;
     passed&=ChooseProfile(ids,windows,owners,new[]{60,30})==0;
     passed&=ChooseProfile(ids,windows,owners,new[]{0,0})==-1;
@@ -417,7 +480,7 @@ public static partial class FengshaWeChatWindow {
     passed&=LiteDocument(profile,true,out p)&&p=="wx_test@finder"&&!OfficialDocument(profile,out p);
     passed&=LiteDocument(profile.Replace("%40","%2540"),true,out p)&&p=="wx_test@finder";
     foreach(string bad in new[]{profile.Replace("%40","%252540"),profile.Replace("%40","%2526x%253D%2540"),profile+"&username=other@finder",profile.Replace("liteapp.weixin.qq.com","liteapp.weixin.qq.com.example"),profile.Replace("https:","http:"),profile.Replace("profile","home"),profile.Replace("wx_test","bad%23"),profile.Replace("wxalite123","xyz")})passed&=!LiteDocument(bad,true,out p);
-    return new {ok=passed,action="self-test",status=passed?"passed":"failed",uiAccessed=false,threadModel=Thread.CurrentThread.GetApartmentState().ToString(),ownershipChecks=6,standaloneWindowChecks=4,documentQueryChecks=3};
+    return new {ok=passed,action="self-test",status=passed?"passed":"failed",uiAccessed=false,threadModel=Thread.CurrentThread.GetApartmentState().ToString(),ownershipChecks=6,standaloneWindowChecks=4,documentQueryChecks=3,browserTitleChecks=10,cardLabelChecks=5,previewChecks=5};
   }
   [MTAThread] public static int Main(string[] args) {
     object result=null;

@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Download, Link2, LoaderCircle, RefreshCw, Search, Square } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Check, Copy, Download, Link2, LoaderCircle, RefreshCw, Search, Square } from 'lucide-react';
 import { enqueueInChunks } from './batch.js';
 import { collectibleIndexes, normalizeProfile, profileConfirmed } from '../electron/wechat-profile-state.js';
 import { profileMedia } from './wechatProfileMedia.js';
@@ -32,7 +32,74 @@ function isChosen(row, selected) {
   return row.key && selected.has(row.key) && (!selected.get(row.key) || selected.get(row.key) === row.link?.key);
 }
 
-export default function WeChatProfilePanel({record,busy,stopping,progress,error,submitting,setSubmitting,read,stop,settings,perform,notify,done,media,safe}) {
+// A diagnostic must never click in WeChat, reset a selection or hold the task lock.
+// The component is keyed by record, account and verified profile. Old requests
+// also expire on manual reads or unmount, even when the user returns to the same author.
+function useProfileCheck({ record, perform, read, allowProfileRefresh, locked, editing }) {
+  const [result,setResult]=useState(null);
+  const [checking,setChecking]=useState(false);
+  const serial=useRef(0),inFlight=useRef(false),lastFocus=useRef(0);
+  const current=useRef(null);
+  current.current={record,read,allowProfileRefresh,locked,editing,perform};
+  async function check(manual=false){
+    const now=Date.now(), ctx=current.current;
+    if(ctx.locked||inFlight.current||(!manual&&now-lastFocus.current<1500))return;
+    const version=++serial.current, snapshot=ctx.record;
+    lastFocus.current=now;inFlight.current=true;setChecking(true);
+    try{
+      const report=await ctx.perform('creatorWechatCheck',snapshot.id);
+      if(serial.current!==version||current.current.record.id!==snapshot.id||!report?.status)return;
+      setResult(report);
+      const latest=current.current,view=latest.record.wechatView;
+      // No automatic takeover when the user is filtering, selecting, working
+      // with another source, or needs to confirm a same-name profile.
+      if(!manual&&(report.status==='profile'||(report.status==='candidate'&&!view.cards?.length))&&(report.mergedCount??report.count)>(view.cards?.length||0)&&
+        view.status!=='candidate'&&!latest.locked&&!latest.editing&&latest.allowProfileRefresh()){
+        void latest.read({automatic:true});
+      }
+    }catch{
+      if(serial.current===version)setResult({status:'unavailable',message:'未能完成检查。请保持微信主页打开后重新检查。'});
+    }finally{
+      if(serial.current===version){inFlight.current=false;setChecking(false);}
+    }
+  }
+  useEffect(()=>{
+    let timer;
+    const onFocus=()=>{clearTimeout(timer);timer=setTimeout(()=>check(),400);};
+    onFocus();
+    window.addEventListener('focus',onFocus);
+    return ()=>{clearTimeout(timer);window.removeEventListener('focus',onFocus);serial.current++;inFlight.current=false;};
+  },[]);
+  useEffect(()=>{
+    if(!locked)return;
+    serial.current++;inFlight.current=false;setChecking(false);setResult(null);
+  },[locked]);
+  return {result,checking,recheck:()=>check(true)};
+}
+
+function ProfileCheck({status,checking,recheck,disabled,view,error,note}){
+  const ok=status?.status==='profile';
+  const showReason=status&&!ok&&!error&&!note&&status.status!==view.status;
+  const loaded=Number.isInteger(view.loadedCount)?view.loadedCount:view.cards.length;
+  const previous=Number.isInteger(view.retainedCount)&&view.retainedCount>0?view.retainedCount:0;
+  return <div className="wx-check">
+    <div className="wx-check-row">
+      <span className={'wx-check-state '+(status&&!ok?'warn':'')}>
+        {checking?<LoaderCircle size={14} className="spin"/>:<Activity size={14}/>}
+        {checking?'正在检查微信主页':ok?'已检测到微信主页':status?'微信主页待核对':'微信主页检查'}
+      </span>
+      {status?.version&&<span>微信 {status.version}{status.updated?' · 版本已变化':''}</span>}
+      {ok&&Number.isInteger(status.count)&&<span>当前加载 {status.count} 条</span>}
+      {previous>0&&<span>上次读取 {loaded} 条，另保留 {previous} 条历史作品</span>}
+      <button className="text-button" disabled={disabled||checking} onClick={recheck}>检查兼容性</button>
+    </div>
+    {showReason&&<p role="status">{status.message}</p>}
+    {ok&&!error&&!note&&(status.mergedCount??status.count)>view.cards.length&&view.status!=='candidate'&&
+      <p role="status">微信已加载更多作品。点「{view.cards.length?'更新清单':'读取微信主页'}」同步。</p>}
+  </div>;
+}
+
+export default function WeChatProfilePanel({allowProfileRefresh,record,busy,stopping,progress,error,submitting,setSubmitting,read,stop,settings,perform,notify,done,media,safe}) {
   const {creator,viewNote}=record;
   const view=useMemo(()=>{
     const normalized=normalizeProfile(record.wechatView);
@@ -66,6 +133,10 @@ export default function WeChatProfilePanel({record,busy,stopping,progress,error,
   const allChosen=chosen.length>0&&chosen.length===visibleLinks.length;
   const locked=busy||submitting||collecting, candidate=view.status==='candidate';
   const unconfirmed=!profileConfirmed(view);
+  const {result:diagnosis,checking,recheck}=useProfileCheck({
+    record,perform,read,allowProfileRefresh,locked,
+    editing:Boolean(selected.size||shares||query||onlyLinks||error)
+  });
   function selectRows(group, count) {
     const next = new Map(selected);
     group.forEach((row,i)=>{ if(i<count) next.set(row.key,row.link?.key); else next.delete(row.key); });
@@ -88,7 +159,7 @@ export default function WeChatProfilePanel({record,busy,stopping,progress,error,
     if(!chosen.length||locked)return;
     setSubmitting(true);
     try{
-      const result=await enqueueInChunks(perform,chosen,{});
+      const result=await enqueueInChunks(perform,chosen,{wechatProfile:{id:record.id,creatorId:view.creatorId}});
       notify('已加入 '+result.added.length+' 条，跳过 '+result.skipped.length+' 条'+(result.error?'，'+result.error:''),!!result.error);
       if(result.added.length&&!result.error)done();
     }finally{setSubmitting(false);}
@@ -96,22 +167,26 @@ export default function WeChatProfilePanel({record,busy,stopping,progress,error,
   return <section className="panel wx-public" aria-label="微信主页作品">
     <div className="wx-public-head">
       <div><h2>微信主页作品 {view.cards.length>0&&<small>已读取 {view.cards.length} 条</small>}</h2>
-        {!view.cards.length&&!error&&<p>{creator.reason}</p>}</div>
+        {!view.cards.length&&!error&&!viewNote&&(!diagnosis||diagnosis.status===view.status)&&<p>{creator.reason}</p>}</div>
       <div className="ai-actions">
         {busy||collecting?<button className="button" disabled={stopping} onClick={stop}><Square size={15}/>{stopping?'正在停止…':collecting?'停止获取':'停止读取'}</button>:<>
           <button className={candidate?'button':'button primary'} disabled={locked} onClick={()=>read({})}><RefreshCw size={15}/>{view.cards.length?'更新清单':'读取微信主页'}</button>
-          {view.cards.length>0&&view.cards.length<500&&<button className="button" disabled={locked} onClick={()=>read({more:true})}>读取更多</button>}
+          {view.cards.length>0&&view.cards.length<500&&!unconfirmed&&<>
+            <button className="button" disabled={locked} onClick={()=>read({more:true})}>读取更多</button>
+            <button className="button" title="持续读取至微信不再加载或达到本次上限，可随时停止" disabled={locked} onClick={()=>read({more:true,untilEnd:true})}>连续读取</button>
+          </>}
           {(candidate||view.status==='selected'&&unconfirmed)&&<button className="button primary" disabled={locked} onClick={()=>read({select:true})}>确认此主页，读取 {view.count||view.cards.length} 条作品</button>}
 
         </>}
         {(busy||collecting)&&<button className="button" onClick={()=>safe('windowAction','close')}>退出程序</button>}
       </div>
     </div>
+    {!locked&&<ProfileCheck status={diagnosis} checking={checking} recheck={recheck} disabled={locked} view={view} error={error} note={viewNote}/>}
     {(busy||collecting)&&<p className="wx-public-progress" role="status"><LoaderCircle size={15} className="spin"/>{stopping?'正在停止，已取得的链接会保留。':progress||(collecting?'正在逐条获取链接，请勿操作微信或剪贴板。':'正在读取微信主页…')}</p>}
     {error&&<p className="wx-public-error" role="alert">{error}</p>}
     {!locked&&!error&&viewNote&&<p className="wx-public-note" role="status">{viewNote}</p>}
     {!view.cards.length?<div className="wx-public-guide">
-      {candidate?<p>微信已加载「{creator.name}」的 {view.count} 条作品。也可以在微信下滑到原视频，再点「读取微信主页」核对。</p>:<p>在电脑微信中点「{creator.name}」的头像或昵称，打开有多列视频封面的主页。保持微信展开，再切回风沙。找不到账号时，可用微信「搜一搜」搜索博主名。</p>}
+      {candidate?<p>微信已加载「{creator.name}」的 {view.count} 条作品。也可以在微信下滑到原视频，再点「读取微信主页」核对。</p>:<p>在微信「搜一搜」搜索「{creator.name}」，点头像进入有博主介绍和作品网格的主页，再切回风沙。</p>}
       {record.wechatSeed?.title&&<p>原视频「{record.wechatSeed.title}」</p>}
       <button className="text-button" disabled={locked} onClick={async()=>{try{await navigator.clipboard.writeText(creator.name);notify('已复制博主名，可在微信中搜索');}catch{notify('复制失败，请手动输入博主名',true);}}}>复制博主名</button>
     </div>:<>
@@ -151,7 +226,7 @@ export default function WeChatProfilePanel({record,busy,stopping,progress,error,
         <textarea aria-label="补充视频号链接" rows={3} value={shares} disabled={locked} onChange={e=>setShares(e.target.value)} placeholder="https://weixin.qq.com/sph/…"/>
         <button className="button" disabled={locked||!shares.trim()} onClick={async()=>{if(await read({shares}))setShares('');}}><Check size={15}/>识别并匹配</button>
       </details>
-      <div className="wx-public-list">
+      <div className="wx-public-list" key={keyword+'-'+onlyLinks}>
         {rows.map(row=>{
           const {title,duration,pinned,index,link,saved,pending,key}=row;
           const Row=key?'label':'div';

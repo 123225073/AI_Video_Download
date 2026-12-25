@@ -38,3 +38,14 @@
 .wx-public-row input{justify-self:center;accent-color:#0c7166}
 .wx-public-row .text-button{font-size:13px;padding:0;white-space:nowrap;justify-self:end}
 @media(max-width:1150px){.wx-public{padding:16px}.wx-public-row{grid-template-columns:22px minmax(0,1fr) 48px 74px;gap:7px;font-size:13px}.application .wx-public .button{font-size:12px;padding-inline:10px}}
+
+.wx-check{font-size:13px;color:var(--muted);padding:8px 0;border-bottom:1px solid var(--line)}
+.wx-check-row,.wx-check-state{display:flex;align-items:center;gap:6px}
+.wx-check-row{flex-wrap:wrap;gap:4px 16px}
+.wx-check-state{color:var(--brand-ink);font-weight:600}
+.wx-check-state.warn{color:var(--amber)}
+.wx-check-row button{margin-left:auto;font-size:13px}
+.wx-check p{margin:4px 0;color:var(--amber);font-size:13px}
+.wx-public-progress{position:sticky;top:0;z-index:1}
+.wx-public .wx-public-list{overscroll-behavior:contain}
+@media(max-width:1150px){.wx-public-head .ai-actions{gap:6px}.wx-public .wx-public-row{padding:9px 6px}}

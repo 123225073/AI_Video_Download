@@ -39,7 +39,8 @@ const env = { ...process.env, FENGSHA_TEST_MODE: '1', FENGSHA_TEST_DATA: profile
 delete env.ELECTRON_RUN_AS_NODE;
 const result = { ok: false, steps: [], errors: [] };
 const app = await electron.launch({
-  args: [root, '--agent-background', '--agent-data-dir', profile, '--disable-background-networking'],
+  // Test mode already hides the UI. A CLI background session would quit after 30 s of idle IPC.
+  args: [root, '--agent-data-dir', profile, '--disable-background-networking'],
   env, timeout: 45000,
 });
 try {
@@ -167,6 +168,34 @@ try {
   await panel.getByText('已有链接', { exact: true }).first().waitFor();
   assert.equal(await panel.getByText('已有链接', { exact: true }).count(), 2);
   result.steps.push('重试取两条，真实队列入队，切回后链接保留');
+  const another = { ...items[1], author: '离线合成第二位作者', key: 'second-author',
+    url: 'https://weixin.qq.com/sph/OFFLINE_TEST_SECOND' };
+  await app.evaluate((_, item) => {
+    const { creators, engine } = globalThis.fengshaTest;
+    engine.parse = async (url, options) => {
+      if (url !== item.url || options.allowCollector !== false) throw Error('第二条链接不一致');
+      return { items: [item] };
+    };
+    creators.connection.windowHelper.profile = async author => {
+      if (author !== item.author) throw Error('作者不一致');
+      return { ok: true, status: 'profile', name: author, creatorId: 'other@finder', matched: 1,
+        cards: ['封面 01:02 推荐 11 ' + item.title, '封面 01:25 推荐 51 第二位作者的新作品'] };
+    };
+  }, another);
+  await panel.getByRole('checkbox').first().check();
+  const source = page.getByRole('textbox', { name: '博主链接', exact: true });
+  await source.fill(another.url);
+  await button(page, '识别新博主').click();
+  await page.getByRole('heading', { name: another.author, exact: true }).waitFor();
+  await panel.getByText('已读取 2 条', { exact: true }).waitFor();
+  assert.equal(await panel.getByRole('checkbox').count(), 2);
+  assert.equal(await panel.getByRole('checkbox', { checked: true }).count(), 0);
+  assert.equal(await panel.getByText('已有链接', { exact: true }).count(), 0);
+  assert.deepEqual(await app.evaluate(() => [
+    globalThis.offlineNetworkAttempts, globalThis.profileFixture.forbidden,
+    globalThis.fengshaTest.creators.last().source, globalThis.fengshaTest.store.list('task').length
+  ]), [0, [], another.url, 2]);
+  result.steps.push('通过另一条分享链接切换博主，同标题不沿用勾选和链接，原队列保留');
   assert.deepEqual(result.errors, []);
   result.ok = true;
 } finally {
