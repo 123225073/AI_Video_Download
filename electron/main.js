@@ -4,6 +4,7 @@ import nodeNet from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, ipcMain, dialog, shell, clipboard, protocol, net, safeStorage, session } from 'electron';
 import { Store } from './store.js';
+import { closeQuestion, stopWorkers, retryAfterSave } from './shutdown.js';
 import { createUpdater } from './app-update.js';
 import { createUpdateFetch } from './update-source.js';
 import { prepareInstall, backupDatabases, unsafeLocation } from './install-update.js';
@@ -65,7 +66,8 @@ let videoWorkflow;
 let win, store, queue, accounts, engine, creators, userSearch, ai, transcriptions, wechatCreators, collectorConnection, environment = [], parseProgress = null, closing = false, quitting = false;
 let agentServer, agentIdleTimer;
 let backendReady = false;
-let exitWaitingForSave = false;
+let exitWaitingFor = null;
+let exitProgress = '';
 let environmentCheck;
 function checkEnvironment() {
   // Some components unpack before printing a version. A manual check can
@@ -110,7 +112,7 @@ function snapshot(refreshFiles = true) {
   const checkFiles = refreshFiles || now - lastMediaCheck >= 2000;
   if (checkFiles) lastMediaCheck = now;
   return {
-    storageError:storageNotice(),
+    storageError:storageNotice(), exitProgress,
     articles:articles ? {busy:!!articles.active,discovery:articles.record,library:articleRows(articleStore),directory:articles.directory} : {unavailable:articleError},
     videoTasks:videoWorkflow.jobs.size ? videoWorkflow.list() : videoRows(store),
     version:app.getVersion(),settings:store.settings(),tasks:taskRows(store),media:mediaRows(store,checkFiles),
@@ -142,7 +144,7 @@ else {
   let showOnReady = !background && (!testMode || process.env.FENGSHA_TEST_VISIBLE === '1');
   let rendererPainted = false;
   const showMain = () => {
-    if (!backendReady || !rendererPainted || !showOnReady || (closing && !exitWaitingForSave) || quitting || win.isDestroyed()) return;
+    if (!backendReady || !rendererPainted || !showOnReady || (closing && !exitWaitingFor) || quitting || win.isDestroyed()) return;
     if (win.isMinimized()) win.restore();
     win.show();
     win.focus();
@@ -266,7 +268,7 @@ else {
   const bin = app.isPackaged ? path.join(process.resourcesPath, 'bin') : path.join(root, 'bin');
   store = await Store.open(app.getPath('userData'), { savePath: storage.downloadDirectory, concurrency: 'auto', quality: 'best', retries: 3, archive: 'collection', skipDuplicates: true, autoStart: false });
   const onSaveState = saved => {
-    if (saved && exitWaitingForSave && !storageNotice()) queueMicrotask(finishExit);
+    if (saved && exitWaitingFor && !storageNotice()) retryAfterSave(() => exitWaitingFor, finishExit);
     else changed();
   };
   store.onSaveState = onSaveState;
@@ -398,14 +400,15 @@ else {
   protocol.handle('fengsha-media', createMediaProtocolHandler({ store, contentStudio, fetchFile: (url, options) => net.fetch(url, options) }));
   handle('creator-refresh', id => { searchNotBusy(); return creators.refresh(id); });
   handle('creator-recover', id => creators.recover(id));
-  let parseController;
+  let parseController, desktopParse;
   const parseLinks = async (text, limit = 30, quiet = true, desktop = false, deadline, pinned) => {
     if (parseProgress || creators.progress() || userSearch.active || contentSearch.active || contentStudio.active || contentStudio.remixController || comments.active || contacts.active) throw new Error('正在搜索、识别或读取博主，请等待当前操作结束');
     const urls = linksFromText(text); if (!urls.length) throw new Error('未找到链接，请粘贴平台分享链接'); if (urls.length > 30) throw new Error('一次最多识别 30 个链接');
     limit = Math.max(1, Math.min(300, Number(limit) || 30)); const results = [];
     const controller = new AbortController();
     const { signal } = controller;
-    if (desktop) parseController = controller;
+    parseController = controller;
+    if (desktop) desktopParse = controller;
     const timeout = !desktop && deadline ? setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now())) : null;
     try {
       for (const [index, url] of urls.entries()) {
@@ -429,13 +432,13 @@ else {
       return signal.aborted ? { stopped: true, results } : results;
     } finally {
       clearTimeout(timeout);
-      parseController = null;
+      parseController = desktopParse = null;
       parseProgress = null;
       changed();
     }
   };
   handle('parse', (text, limit, connect) => parseLinks(text, limit, connect !== true, true));
-  handle('stop-parse', () => { parseController?.abort(); });
+  handle('stop-parse', () => { desktopParse?.abort(); });
   handle('enqueue', (items, options) => queue.enqueue(items, options));
   handle('remove-records',(kind,ids)=>queue.removeRecords(kind,ids));
   handle('creator-identify', text => { searchNotBusy(); if (parseProgress) throw new Error('正在识别视频，请等待当前识别结束'); const urls = linksFromText(text); if (urls.length !== 1) throw new Error('识别博主时请粘贴一个视频或博主主页链接'); return creators.identify(urls[0],{desktop:true}); });
@@ -557,15 +560,22 @@ else {
     }
   }
   let closePromptOpen = false;
+  function showExitProgress(message, error) {
+    exitProgress = message;
+    if (!backendReady || win.isDestroyed()) return;
+    try {
+      const state = snapshot(false);
+      if (error) state.storageError = error;
+      win.webContents.send('fengsha:changed', state);
+    } catch { /* A renderer that is closing must not prevent cleanup. */ }
+  }
   function finishExit() {
     if (quitting) return;
     // Stopping active workers can create one last checkpoint. If that write
     // fails, keep the in-memory data and let the title-bar close button retry.
     if (!canSaveBeforeExit()) {
-      exitWaitingForSave = true;
-      if (!win.isDestroyed()) win.webContents.send('fengsha:changed', {
-        ...snapshot(false), storageError:'任务已停止，最后的修改尚未保存。请检查磁盘空间和目录权限，再点关闭重试。'
-      });
+      exitWaitingFor = 'save';
+      showExitProgress('', '任务已停止，最后的修改尚未保存。请检查磁盘空间和目录权限，再点关闭重试。');
       return;
     }
     quitting = true;
@@ -575,21 +585,37 @@ else {
     app.quit();
   }
   async function shutdown(commitUpdate) {
-    if (exitWaitingForSave) return finishExit();
-    if (closing || quitting || !canSaveBeforeExit()) return;
-    closing = true;
-    updater.close();
-    accounts.stopLoginWatches();
-    parseController?.abort();
-    clearTimeout(changedTimer);
-    clearInterval(agentIdleTimer);
-    // Always reach the connection cleanup and final database checkpoint,
-    // even when an individual worker fails while cancelling its job.
-    for (const service of [agentServer, articles, comments, contacts, contentSearch, videoWorkflow, contentStudio,
-      voice, contentPublisher, sourceWindows, userSearch, creators, transcriptions, queue, collectorConnection, accounts.youtubeLogin, accounts.externalBrowser]) {
-      try { await service?.close(); }
-      catch { console.warn('风沙退出时未能完整关闭组件', service?.constructor?.name); }
+    if (quitting || (closing && !exitWaitingFor)) return;
+    if (exitWaitingFor === 'save') return finishExit();
+    if (!canSaveBeforeExit()) {
+      showExitProgress('', '资料尚未保存。请检查磁盘空间和目录权限，再点关闭重试。');
+      return;
     }
+    const retry = exitWaitingFor;
+    exitWaitingFor = null;
+    closing = true;
+    if (!retry) {
+      updater.close();
+      accounts.stopLoginWatches();
+      clearTimeout(changedTimer);
+      clearInterval(agentIdleTimer);
+      showExitProgress('正在停止任务并保存进度…');
+      await stopWorkers({ agentServer, parseController, creators, queue, videoWorkflow, contentStudio, transcriptions,
+        others: [articles, comments, contacts, contentSearch, voice, contentPublisher, sourceWindows, userSearch] });
+    }
+    showExitProgress('正在恢复网络并保存登录状态…');
+    // A failed network restore must stay visible and retryable. Never exit
+    // (or commit an update) while the original connection is still leased.
+    try {
+      if (collectorConnection.state.phase === 'error' && !collectorConnection.leaseFile)
+        await collectorConnection.recover();
+      await collectorConnection.close();
+    } catch {
+      exitWaitingFor = 'network';
+      showExitProgress('', '任务已停止，原网络尚未恢复。请稍后再点关闭重试。');
+      return;
+    }
+    await Promise.allSettled([accounts.youtubeLogin?.close(), accounts.externalBrowser?.close()]);
     try { await accounts.flushAll(); }
     catch { console.warn('风沙退出时无法保存全部登录会话'); }
     if (commitUpdate && canSaveBeforeExit()) {
@@ -601,16 +627,19 @@ else {
   win.on('close', async e => {
     if (quitting) return;
     e.preventDefault();
-    if (exitWaitingForSave) return finishExit();
+    if (exitWaitingFor) return shutdown();
     if (closing || closePromptOpen) return;
-    if (workInProgress()) {
+    if (workInProgress() || agentServer?.active) {
       closePromptOpen = true;
       try {
-        const choice = await dialog.showMessageBox(win, {
-          type: 'question', buttons: ['继续处理', '停止任务并退出'], defaultId: 0, cancelId: 0,
-          message: '仍有任务正在处理，是否退出？', detail: '退出将中断当前操作。已保存的记录可在下次启动时查看。'
-        });
-        if (choice.response === 0 || closing || quitting) return;
+        const currentCreator = creators.active;
+        const choice = await dialog.showMessageBox(win, closeQuestion(Boolean(currentCreator)));
+        if (closing || quitting) return;
+        if (choice.response === 2 && currentCreator && currentCreator === creators.active) {
+          creators.cancel();
+          changed();
+        }
+        if (choice.response !== 1) return;
       } finally { closePromptOpen = false; }
     }
     await shutdown();

@@ -1,3 +1,8 @@
+.closing-progress{position:fixed;inset:0;z-index:10000;display:grid;place-items:center;background:#0b1c22a8;backdrop-filter:blur(3px)}
+.closing-progress>div{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:8px 14px;background:white;border-radius:16px;color:#142d32;padding:25px 32px;max-width:min(480px,90vw);box-shadow:0 16px 56px #10273324}
+.closing-progress svg{grid-row:span 2;color:var(--brand)}
+.closing-progress strong{font-size:18px}
+.closing-progress span{color:#49636b;font-size:14px}
 .collector-prompt-backdrop{position:fixed;inset:0;z-index:100;background:#10243c66;display:flex;align-items:center;justify-content:center;padding:16px}
 .collector-prompt-dialog{width:min(640px,100%);max-height:calc(100dvh - 32px);overflow:auto;background:white;border-radius:14px;padding:22px 24px;box-shadow:0 20px 60px #10243c33;box-sizing:border-box}
 .collector-prompt-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}

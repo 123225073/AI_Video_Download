@@ -236,7 +236,7 @@ function App() {
     try {
       return await call(name, ...args);
     } catch (e) {
-      if (!['openExternalLogin','completeAccount'].includes(name)) notify(e.message, true);
+      if (!['openExternalLogin','completeAccount','creatorWechatView','creatorIdentify'].includes(name)) notify(e.message, true);
       throw e;
     }
   };
@@ -321,7 +321,8 @@ function App() {
     try {
       setCreatorRecord(await perform('creatorIdentify', input));
     } catch (e) {
-      if (e.code === CREATOR_LOGIN_REQUIRED) ensureCreatorLogin('B站', e.message);
+      if (e.code === 'CREATOR_CANCELLED') notify('已取消识别，原作品清单已保留');
+      else if (e.code === CREATOR_LOGIN_REQUIRED) ensureCreatorLogin('B站', e.message);
       else {
         setCreatorRecord(null);
         setCreatorError(e.message);
@@ -360,6 +361,9 @@ function App() {
         </div>
       </div>
 
+      {state.exitProgress && <div className="closing-progress" role="status" aria-live="polite">
+        <div><LoaderCircle className="spin" size={22}/><strong>正在退出风沙</strong><span>{state.exitProgress}</span></div>
+      </div>}
       <UpdateNotice />
       <div className="body">
         <Sidebar

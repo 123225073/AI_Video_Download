@@ -7,7 +7,7 @@ function formatClock(ts) {
   catch { return ''; }
 }
 
-export default function CollectorConnectionPrompt({ connection, perform, onStop, stopping = false, onUseCollected, collectedLabel, collectedUnavailable, error }) {
+export default function CollectorConnectionPrompt({ connection, perform, onStop, onExit, stopping = false, onUseCollected, collectedLabel, collectedUnavailable, error }) {
   const titleId = useId(), dialog = useRef(null), checking = useRef(false), mounted = useRef(false);
   const [detecting, setDetecting] = useState(false), [message, setMessage] = useState('');
   const [probe, setProbe] = useState(null), [probeCount, setProbeCount] = useState(0);
@@ -37,6 +37,15 @@ export default function CollectorConnectionPrompt({ connection, perform, onStop,
     try { await fn(); }
     catch (error) { if (mounted.current) setMessage(error.message); }
     finally { action.current = null; if (mounted.current) setActing(null); }
+  }
+  // Cancelling a pending check must not depend on the check finishing first.
+  const stopRequested=useRef(false);
+  async function cancelWait() {
+    if(stopping||stopRequested.current)return;
+    stopRequested.current=true;
+    try { await onStop(); }
+    catch(error){ if(mounted.current)setMessage(error.message); }
+    finally { stopRequested.current=false; }
   }
   async function openPage() {
     try {
@@ -79,7 +88,7 @@ export default function CollectorConnectionPrompt({ connection, perform, onStop,
     finally { checking.current = false; if (mounted.current) setDetecting(false); }
   }
   function keepFocus(event) {
-    if (event.key === 'Escape') { event.preventDefault(); performAction('stop', onStop); return; }
+    if (event.key === 'Escape') { event.preventDefault(); void cancelWait(); return; }
     if (event.key !== 'Tab') return;
     const buttons = [...dialog.current.querySelectorAll('button:not(:disabled)')];
     const first = buttons[0], last = buttons.at(-1);
@@ -118,7 +127,8 @@ export default function CollectorConnectionPrompt({ connection, perform, onStop,
         <button className="button primary" disabled={!!acting || detecting || stopping} onClick={()=>performAction('open',openPage)}><ExternalLink size={16}/>打开微信视频号</button>
         <button className="button" disabled={!!acting || detecting || stopping} onClick={detect}>{detecting ? <LoaderCircle className="spin" size={16}/> : <RefreshCw size={15}/>}{detecting ? '正在检测…' : '立即检测'}</button>
         {onUseCollected && <button className="button primary" disabled={!!acting || detecting || stopping} onClick={()=>performAction('use',onUseCollected)}>{acting==='use'?'正在使用已有内容…':collectedLabel||'直接使用已采集内容'}</button>}
-        <button className="button" disabled={!!acting || detecting || stopping} onClick={()=>performAction('stop',onStop)}><Square size={16}/>{stopping||acting==='stop' ? '正在停止…' : '停止并保留已有结果'}</button>
+        {onExit&&<button className="button" onClick={onExit}>退出程序</button>}
+        <button className="button" disabled={stopping||acting==='use'} onClick={cancelWait}><Square size={16}/>{stopping ? '正在停止…' : '停止并保留已有结果'}</button>
       </div>
       <small>接入后自动继续，按原链接确认作者。等待超时会保留已读取清单，可重新识别或继续读取。</small>
     </section>

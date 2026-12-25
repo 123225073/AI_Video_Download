@@ -1,23 +1,40 @@
+.wx-public-legacy{margin-top:16px;padding-top:12px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
+.wx-public-legacy summary{cursor:pointer;width:fit-content}
+.wx-public-legacy button+button{margin-left:12px}
 .wx-public{padding:22px 24px;margin-top:18px;min-width:0}
-.wx-public-head,.wx-public-bar{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.wx-public-head,.wx-public-head .ai-actions,.wx-public-bar,.wx-public-actions,.wx-public-actions>div,.wx-public-counts,.wx-public-progress{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
 .wx-public-head{justify-content:space-between}
-.wx-public-head>div:first-child{flex:1 1 380px}
+.wx-public-head>div:first-child{flex:1 1 215px}
 .wx-public h2{font-size:18px;margin:0}
 .wx-public h2 small,.wx-public-index,.wx-public-meta{color:#60757a;font-size:13px;font-weight:400}
 .wx-public h2 small{margin-left:8px;display:inline-block}
 .wx-public p{color:#486065;line-height:1.65;font-size:14px;margin:8px 0;overflow-wrap:anywhere}
-.wx-public-guide,.wx-public-tip{border-radius:10px;background:#eff8f6;padding:10px 14px}
+.wx-public-guide,.wx-public-tip,.wx-public .wx-public-error,.wx-public .wx-public-note,.wx-public .wx-public-progress{border-radius:10px;background:var(--brand-soft);padding:10px 14px}
+.wx-public .wx-public-tip,.wx-public .wx-public-note,.wx-public .wx-public-progress{color:var(--brand-ink);font-size:13px;line-height:1.7}
+.wx-public .wx-public-error{background:var(--amber-soft);color:var(--amber);font-size:13px}
+.wx-public-counts{gap:8px 22px;margin:12px 0;font-size:13px;color:var(--muted)}
+.wx-public-counts b{color:var(--ink);font-size:16px;font-variant-numeric:tabular-nums}
+.wx-public-counts span:first-child b{color:var(--brand)}
+.wx-public-actions{justify-content:space-between;gap:10px 16px}
+.wx-public-actions>div{gap:8px}
+.wx-public-actions>div:last-child{margin-left:auto}
+.wx-public-actions select{height:36px;font-size:13px}
+.wx-public .wx-public-filtered{font-size:12px;color:var(--muted);margin:5px 0}
 .wx-public-bar{margin:16px 0 10px}
 .wx-public-bar label{flex:1 1 230px;display:flex;align-items:center;gap:8px;color:#597072}
 .wx-public-bar input{width:100%;min-width:100px}
 .wx-public-shares summary{cursor:pointer;color:#0c7166;font-size:14px;padding:8px 0 12px}
 .wx-public-shares textarea{display:block;width:100%;margin-bottom:8px;resize:vertical}
 .wx-public-list{max-height:58vh;overflow:auto;border-top:1px solid #dbe7e4;scrollbar-gutter:stable}
-.wx-public-row{display:grid;grid-template-columns:32px minmax(0,1fr) 64px 68px;gap:12px;align-items:center;padding:13px 9px;border-bottom:1px solid #e0eae7;line-height:1.6;font-size:14px;overflow-wrap:anywhere;user-select:text}
-.wx-public-row.linked{background:#f1faf6;cursor:pointer}
+.wx-public-row{display:grid;grid-template-columns:32px minmax(0,1fr) 64px 78px;gap:12px;align-items:center;padding:12px 9px;border-bottom:1px solid #e0eae7;line-height:1.6;font-size:14px;overflow-wrap:anywhere;user-select:text}
+.wx-public-row.linked,.wx-public-row.pending{cursor:pointer}
+.wx-public-row.linked{background:var(--surface-subtle)}
+.wx-public-row:is(.linked,.pending):hover{background:var(--soft)}
+.wx-public-row.checked,.wx-public-row.checked:hover{background:var(--brand-soft);box-shadow:inset 3px 0 var(--brand)}
+.wx-public-row:has(input:disabled){cursor:default}
 .wx-public-row small{margin-right:8px;color:#09665b}
 .wx-public-row time,.wx-public-index{font-variant-numeric:tabular-nums;text-align:center}
 .wx-public-row .badge,.wx-public-meta{justify-self:end;white-space:nowrap}
 .wx-public-row input{justify-self:center;accent-color:#0c7166}
 .wx-public-row .text-button{font-size:13px;padding:0;white-space:nowrap;justify-self:end}
-@media(max-width:1050px){.wx-public{padding:16px}.wx-public-row{grid-template-columns:22px minmax(0,1fr) 48px 58px;gap:7px;font-size:13px}}
+@media(max-width:1150px){.wx-public{padding:16px}.wx-public-row{grid-template-columns:22px minmax(0,1fr) 48px 74px;gap:7px;font-size:13px}.application .wx-public .button{font-size:12px;padding-inline:10px}}

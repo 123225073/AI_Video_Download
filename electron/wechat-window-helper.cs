@@ -14,7 +14,7 @@ using Microsoft.Win32;
 // Product helper: inspect only WeChat-owned browser documents and refresh only
 // a verified Channels document through its own toolbar menu. No key injection,
 // foreground activation, network, certificates, cookies or chat-content reads.
-public static class FengshaWeChatWindow {
+public static partial class FengshaWeChatWindow {
   delegate bool EnumWindow(IntPtr window,IntPtr parameter);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindow callback,IntPtr parameter);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint processId);
@@ -30,7 +30,8 @@ public static class FengshaWeChatWindow {
   static int NodesVisited=0;
   static bool UnsupportedDocumentOwner=false;
   static bool DocumentQueryFailed=false;
-  static bool LiteAppFound=false;
+  static readonly List<Candidate> Previews=new List<Candidate>();
+  static bool LiteAppFound=false,FeedVisible=false,WindowMinimized=false;
   sealed class ProcessMetadata { public uint Id;public uint Parent;public string Path;public DateTime Created; }
   [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct ProcessEntry {public uint Size;public uint Usage;public uint Id;public UIntPtr Heap;public uint Module;public uint Threads;public uint Parent;public int Priority;public uint Flags;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string Exe;}
   [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags,uint process);
@@ -151,6 +152,10 @@ public static class FengshaWeChatWindow {
       foreach(string pair in url.Query.TrimStart('?').Split('&')){
         int i=pair.IndexOf('=');if(i<=0||Uri.UnescapeDataString(pair.Substring(0,i))!="username")continue;
         string id=Uri.UnescapeDataString(pair.Substring(i+1));
+        // Search and feed entry points encode the @ delimiter differently.
+        // Accept only the exact remaining suffix, never recursively unescape a query.
+        if(Regex.IsMatch(id,@"\A[A-Za-z0-9_-]{1,280}%40finder\z"))
+          id=id.Substring(0,id.Length-"%40finder".Length)+"@finder";
         if(creatorId!=null||!Regex.IsMatch(id,@"\A[A-Za-z0-9_-]{1,280}@finder\z"))return false;
         creatorId=id;
       }
@@ -167,6 +172,30 @@ public static class FengshaWeChatWindow {
   static bool ProfileDocument(AutomationElement doc,string author,out string id) {
     id=null;
     return doc.Current.ControlType==ControlType.Document&&doc.Current.Name==author&&doc.Current.AutomationId=="RootWebArea"&&LiteDocument(DocumentValue(doc),true,out id);
+  }
+  // LiteApp can retain a second, shorter web area behind the active profile.
+  // Never combine their cards. Different accounts, windows or authors remain ambiguous.
+  static int ChooseProfile(string[] ids,IntPtr[] windows,uint[] owners,int[] scores) {
+    int best=-1;
+    for(int i=0;i<ids.Length;i++){
+      if(ids[i]!=ids[0]||windows[i]!=windows[0]||owners[i]!=owners[0])return -1;
+      if(scores[i]>0&&(best<0||scores[i]>scores[best]))best=i;
+    }
+    return best;
+  }
+  static Candidate CurrentProfile(List<Candidate> matches){
+    int n=matches.Count;
+    var ids=new string[n];var windows=new IntPtr[n];var owners=new uint[n];var scores=new int[n];
+    var focus=new PropertyCondition(AutomationElement.HasKeyboardFocusProperty,true);
+    for(int i=0;i<n;i++){
+      var m=matches[i];var doc=m.Document;
+      ids[i]=m.Path;windows[i]=m.Window;owners[i]=m.Process;
+      if(doc.Current.IsOffscreen||!doc.Current.IsEnabled||doc.Current.BoundingRectangle.IsEmpty)continue;
+      if(doc.Current.HasKeyboardFocus||doc.FindFirst(TreeScope.Descendants,focus)!=null)scores[i]=1000;
+      else scores[i]=1+Math.Min(500,doc.FindAll(TreeScope.Descendants,new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button)).Count);
+    }
+    int best=ChooseProfile(ids,windows,owners,scores);
+    return best<0?null:matches[best];
   }
   static object Profile(Candidate target,string author,string expected) {
     string id;
@@ -208,16 +237,35 @@ public static class FengshaWeChatWindow {
       if(!Owned(window,process))return true;
       try {
         Stage="window-properties";
+        if(author!=null && IsIconic(window)){WindowMinimized=true;return true;}
         var root=AutomationElement.FromHandle(window);
         if(root.Current.Name!="微信"&&root.Current.Name!="视频号")return true;
         // Request only the exact public Channels document from the provider.
         // No structural walk, control-list enumeration, other names, text or
         // inaccessible/private UI descendants are returned to this client.
         Stage="document-query";
-        var documentCondition=new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Document),new PropertyCondition(AutomationElement.NameProperty,"视频号"),new PropertyCondition(AutomationElement.AutomationIdProperty,"RootWebArea"));
-        if(author!=null)documentCondition=new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Document),new PropertyCondition(AutomationElement.NameProperty,author),new PropertyCondition(AutomationElement.AutomationIdProperty,"RootWebArea"));
+        Condition nameCondition=new PropertyCondition(AutomationElement.NameProperty,"视频号");
+        if(author!=null)nameCondition=new OrCondition(nameCondition,new PropertyCondition(AutomationElement.NameProperty,author));
+        var documentCondition=new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Document),nameCondition,new PropertyCondition(AutomationElement.AutomationIdProperty,"RootWebArea"));
         var documents=root.FindAll(TreeScope.Descendants,documentCondition);NodesVisited+=documents.Count;
-        foreach(AutomationElement doc in documents){string path;observed++;if(!DocumentOwner(process,doc.Current.ProcessId)){UnsupportedDocumentOwner=true;continue;}if(author!=null?ProfileDocument(doc,author,out path):DocumentURL(doc,out path))found.Add(new Candidate {Window=window,Process=process,Root=root,Document=doc,Path=path});}
+        foreach(AutomationElement doc in documents){
+          string path;
+          if(!DocumentOwner(process,doc.Current.ProcessId)){UnsupportedDocumentOwner=true;continue;}
+          if(author!=null && doc.Current.Name=="视频号" && !doc.Current.IsOffscreen) {
+            string value=DocumentValue(doc),ignored;
+            if(LiteDocument(value,false,out ignored)){
+              LiteAppFound=true;
+              string page=new Uri(value).AbsolutePath.TrimEnd('/');
+              if(page.EndsWith("/feed",StringComparison.Ordinal)||page.EndsWith("/detail",StringComparison.Ordinal)){
+                FeedVisible=true;
+                Previews.Add(new Candidate{Window=window,Process=process,Root=root,Document=doc});
+              }
+            }
+          }
+          if(author!=null && doc.Current.Name!=author)continue;
+          observed++;
+          if(author!=null?ProfileDocument(doc,author,out path):DocumentURL(doc,out path))found.Add(new Candidate {Window=window,Process=process,Root=root,Document=doc,Path=path});
+        }
       }catch(ElementNotAvailableException){DocumentQueryFailed=true;}catch(InvalidOperationException){DocumentQueryFailed=true;}
       return true;
     },IntPtr.Zero);documentCount=observed;return found;
@@ -291,11 +339,11 @@ public static class FengshaWeChatWindow {
   static bool Invoke(AutomationElement element) { object pattern;if(!element.TryGetCurrentPattern(InvokePattern.Pattern,out pattern))return false;((InvokePattern)pattern).Invoke();return true; }
   static object Run(string action) {
     string author=null,expected=null;
-    if(action=="profile"||action=="profile-next"){
+    if(action=="profile"||action=="profile-open"||action=="profile-next"||action=="profile-link"){
       Console.InputEncoding=new UTF8Encoding(false);
       author=Console.ReadLine();
       if(String.IsNullOrWhiteSpace(author)||author.Length>128||author!=author.Trim()||Regex.IsMatch(author,@"[\x00-\x1f]|://")||author=="未知作者")return new {ok=false,status="invalid-author"};
-      if(action=="profile-next"){
+      if(action=="profile-next"||action=="profile-link"){
         expected=Console.ReadLine();
         if(expected==null||!Regex.IsMatch(expected,@"\A[A-Za-z0-9_-]{1,280}@finder\z"))return new {ok=false,status="invalid-author"};
       }
@@ -303,8 +351,20 @@ public static class FengshaWeChatWindow {
     int documentCount;var candidates=Candidates(out documentCount,author);var report=new Dictionary<string,object>{{"ok",true},{"action",action},{"matched",candidates.Count},{"candidateDocuments",documentCount},{"nodesVisited",NodesVisited},{"refreshAttempted",false},{"refreshed",false}};
     if(UnsupportedDocumentOwner){report["status"]="unsupported-document-owner";return report;}
     if(author!=null&&DocumentQueryFailed){report["status"]="unsupported-document-query";return report;}
+    if(action=="profile-open"){
+      if(candidates.Count==0&&Previews.Count==1&&OpenAuthorGrid(Previews[0],author))
+        return new {ok=true,action=action,status="opened",matched=1};
+      return new {ok=false,status="changed",matched=0};
+    }
+    if(candidates.Count==0&&author!=null&&FeedVisible){report["status"]="feed";return report;}
+    if(candidates.Count==0&&author!=null&&WindowMinimized&&!LiteAppFound&&documentCount==0){report["status"]="minimized";return report;}
     if(candidates.Count==0&&LiteAppFound){report["status"]="liteapp";return report;}
+    if(author!=null&&candidates.Count>1){
+      var current=CurrentProfile(candidates);
+      if(current!=null){candidates.Clear();candidates.Add(current);report["matched"]=1;}
+    }
     if(candidates.Count!=1){report["status"]=candidates.Count==0?MissingDocumentStatus(documentCount,DocumentQueryFailed):"ambiguous";return report;}
+    if(action=="profile-link")return CopyProfileLink(candidates[0],author,expected,Console.ReadLine());
     if(author!=null)return Profile(candidates[0],author,expected);
     var target=candidates[0];report["url"]=target.Path;report["processId"]=target.Process;
     if(!Revalidate(target)){report["status"]="changed";return report;}
@@ -344,21 +404,31 @@ public static class FengshaWeChatWindow {
     passed&=WindowRoot(child,new[]{root},lookup,path=>false)==null;
     passed&=WindowRoot(new ProcessMetadata{Id=3,Parent=1,Path=@"C:\Other\WeChatAppEx.exe",Created=child.Created},new[]{root},lookup,path=>true)==null;
     passed&=MissingDocumentStatus(0,false)=="not-found"&&MissingDocumentStatus(0,true)=="unsupported-document-query"&&MissingDocumentStatus(1,false)=="unsupported-document-url";
+    var ids=new[]{"a@finder","a@finder"};var windows=new[]{new IntPtr(1),new IntPtr(1)};var owners=new uint[]{2,2};
+    passed&=AuthorButton("公开博主 已认证 3个朋友关注","公开博主")&&AuthorButton("公开博主","公开博主");
+    passed&=!AuthorButton("公开博主二号 已认证","公开博主")&&!AuthorButton("公开博主 关注","公开博主")&&!AuthorButton("昵称","昵.*");
+    passed&=ChooseProfile(ids,windows,owners,new[]{30,1000})==1;
+    passed&=ChooseProfile(ids,windows,owners,new[]{60,30})==0;
+    passed&=ChooseProfile(ids,windows,owners,new[]{0,0})==-1;
+    passed&=ChooseProfile(new[]{"a@finder","b@finder"},windows,owners,new[]{1000,30})==-1;
+    passed&=ChooseProfile(ids,new[]{new IntPtr(1),new IntPtr(2)},owners,new[]{1000,30})==-1;
+    passed&=ChooseProfile(ids,windows,new uint[]{2,3},new[]{1000,30})==-1;
     var profile="https://liteapp.weixin.qq.com/a/finder/wxalite123/pages/lite/profile?username=wx_test%40finder";
     passed&=LiteDocument(profile,true,out p)&&p=="wx_test@finder"&&!OfficialDocument(profile,out p);
-    foreach(string bad in new[]{profile+"&username=other@finder",profile.Replace("liteapp.weixin.qq.com","liteapp.weixin.qq.com.example"),profile.Replace("https:","http:"),profile.Replace("profile","home"),profile.Replace("wx_test","bad%23"),profile.Replace("wxalite123","xyz")})passed&=!LiteDocument(bad,true,out p);
+    passed&=LiteDocument(profile.Replace("%40","%2540"),true,out p)&&p=="wx_test@finder";
+    foreach(string bad in new[]{profile.Replace("%40","%252540"),profile.Replace("%40","%2526x%253D%2540"),profile+"&username=other@finder",profile.Replace("liteapp.weixin.qq.com","liteapp.weixin.qq.com.example"),profile.Replace("https:","http:"),profile.Replace("profile","home"),profile.Replace("wx_test","bad%23"),profile.Replace("wxalite123","xyz")})passed&=!LiteDocument(bad,true,out p);
     return new {ok=passed,action="self-test",status=passed?"passed":"failed",uiAccessed=false,threadModel=Thread.CurrentThread.GetApartmentState().ToString(),ownershipChecks=6,standaloneWindowChecks=4,documentQueryChecks=3};
   }
   [MTAThread] public static int Main(string[] args) {
     object result=null;
-    if(args.Length!=1||args[0]!="inspect"&&args[0]!="refresh"&&args[0]!="profile"&&args[0]!="profile-next"&&args[0]!="self-test")result=new{ok=false,status="invalid-action"};
+    if(args.Length!=1||args[0]!="inspect"&&args[0]!="refresh"&&args[0]!="profile"&&args[0]!="profile-next"&&args[0]!="profile-link"&&args[0]!="profile-open"&&args[0]!="self-test")result=new{ok=false,status="invalid-action"};
     else if(args[0]=="self-test")result=SelfTest();
     else{
       // A dedicated windowless MTA worker avoids UI-thread/STA message conflicts.
       // UIA providers can block one call indefinitely, so cap the owned helper
       // process independently of the per-walk budget. Never terminate WeChat.
       var worker=new Thread(()=>{try{result=Run(args[0]);}catch(Exception e){result=new{ok=false,status="unavailable",errorType=e.GetType().Name};}});worker.IsBackground=true;worker.SetApartmentState(ApartmentState.MTA);worker.Start();
-      if(!worker.Join(args[0]=="refresh"?8000:4000))result=new{ok=false,status="timeout",stage=Stage,refreshAttempted=RefreshAttempted,refreshed=false,matched=0};
+      if(!worker.Join(args[0]=="profile-link"?36000:args[0]=="profile-open"?11000:args[0]=="refresh"?8000:6500))result=new{ok=false,status="timeout",stage=Stage,refreshAttempted=RefreshAttempted,refreshed=false,matched=0};
     }
     Console.OutputEncoding=new System.Text.UTF8Encoding(false);Console.WriteLine(new JavaScriptSerializer().Serialize(result));Console.Out.Flush();Environment.Exit(0);return 0;
   }

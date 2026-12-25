@@ -45,7 +45,15 @@ async function creator(page, stage) {
   await heading(main, '博主批量下载');
   await heading(main, creatorName);
   const panel = main.getByRole('region', { name: '微信主页作品' });
-  for (const name of ['读取微信主页', '尝试完整采集']) await button(panel, name).waitFor();
+  await button(panel, '读取微信主页').waitFor();
+  const legacy = panel.getByText('旧版微信连接选项', { exact: true });
+  const detect = panel.locator('details button').filter({ hasText: '检测旧版连接' });
+  await legacy.waitFor();
+  assert.equal(await detect.isVisible(), false, stage);
+  await legacy.click();
+  await detect.waitFor();
+  await legacy.click();
+  await detect.waitFor({ state: 'hidden' });
   result.creatorViews.push(stage);
 }
 

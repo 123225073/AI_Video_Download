@@ -12,6 +12,13 @@ test('同一账号本地已下载作品只返回定位所需标识和公开地�
  assert.deepEqual([...m],[[0,{id:video.id,url:video.url}]]);
  assert.equal(profileMedia({...view,status:'verified'},'A',[{...video,creatorId:view.creatorId}]).size,1);
 });
+test('已明确确认的主页只用该行链接或同一作者 ID 匹配本地作品',()=>{
+ const selected={...view,status:'selected',selected:true,confirmedProfileId:view.creatorId};
+ assert.equal(profileMedia(selected,'A',[video]).size,0);
+ assert.equal(profileMedia(selected,'A',[{...video,creatorId:view.creatorId}]).size,1);
+ assert.equal(profileMedia({...selected,positions:[0],links:[{key:video.key,url:video.url}]},'A',[video]).size,1);
+ assert.equal(profileMedia({...selected,confirmedProfileId:'other@finder'},'A',[video]).size,0);
+});
 test('不把账号切换、失效文件、重复、其他平台、同名未确认、时长不符和非分享地址标为本地作品',()=>{
  for(const patch of [{exists:false},{accountId:'B'},{id:'another'},{platform:'抖音'},{author:'其他作者'},
     {creatorId:'different@finder'},{duration:52},{duration:null},{duration:NaN},{title:'不相关'},

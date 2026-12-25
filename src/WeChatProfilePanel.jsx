@@ -1,27 +1,82 @@
-import React, { useMemo, useState } from 'react';
-import { Check, Copy, Download, RefreshCw, Search, Square } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Check, Copy, Download, Link2, LoaderCircle, RefreshCw, Search, Square } from 'lucide-react';
 import { enqueueInChunks } from './batch.js';
-import { normalizeProfile } from '../electron/wechat-profile-state.js';
+import { collectibleIndexes, normalizeProfile, profileConfirmed } from '../electron/wechat-profile-state.js';
 import { profileMedia } from './wechatProfileMedia.js';
 import './WeChatProfilePanel.css';
 
-const clock = seconds => [Math.floor(seconds/60), seconds%60].map(n=>String(n).padStart(2,'0')).join(':');
+const clock = seconds => Number.isInteger(seconds)&&seconds>0
+  ? [Math.floor(seconds/60), seconds%60].map(n=>String(n).padStart(2,'0')).join(':') : '—';
 
-export default function WeChatProfilePanel({record,busy,submitting,setSubmitting,read,stop,settings,perform,notify,done,media,safe}) {
+const batchLimit = 10;
+function profileRows(view, accountId, media) {
+  const local = profileMedia(view, accountId, media);
+  const links = new Map(view.links.map((item, i) => [view.positions[i], item]));
+  const eligible = collectibleIndexes(view);
+  // An index belongs to one snapshot only. A page refresh can insert new cards at the top.
+  const identities = view.cards.map(card => JSON.stringify([view.creatorId, card.title, card.duration]));
+  const counts = new Map();
+  for (const id of identities) counts.set(id, (counts.get(id) || 0) + 1);
+  return view.cards.map((card, index) => {
+    const saved = local.get(index);
+    const link = saved ? null : links.get(index);
+    const id = identities[index];
+    const unique = counts.get(id) === 1;
+    const pending = !saved && !link && unique && eligible.has(index);
+    const key = !link && !pending ? null : unique ? id : 'link:' + link.key;
+    return { ...card, index, key, saved, link, pending };
+  });
+}
+
+function isChosen(row, selected) {
+  return row.key && selected.has(row.key) && (!selected.get(row.key) || selected.get(row.key) === row.link?.key);
+}
+
+export default function WeChatProfilePanel({record,busy,stopping,progress,error,submitting,setSubmitting,read,stop,settings,perform,notify,done,media,safe}) {
   const {creator,viewNote}=record;
-  const view=useMemo(()=>normalizeProfile(record.wechatView),[record.wechatView]);
-  const [query,setQuery]=useState(''),[selected,setSelected]=useState(new Set()),[shares,setShares]=useState('');
+  const view=useMemo(()=>{
+    const normalized=normalizeProfile(record.wechatView);
+    // Keep the original positions even for a legacy card with no readable caption.
+    normalized.cards=normalized.cards.map(card=>typeof card?.title==='string'?card:{...card,title:''});
+    return normalized;
+  },[record.wechatView]);
+  const [query,setQuery]=useState(''),[selected,setSelected]=useState(new Map()),[shares,setShares]=useState('');
   const [onlyLinks,setOnlyLinks]=useState(false);
-  const local=useMemo(()=>profileMedia(view,creator.accountId,media),[view,creator.accountId,media]);
-  const links=new Map(view.links.map((item,i)=>[view.positions[i],item]));
-  const downloadable=view.positions.filter(index=>!local.has(index)).length;
-  const rows=view.cards.map((card,index)=>({...card,index,link:local.has(index)?null:links.get(index),saved:local.get(index)}))
-    .filter(c=>(!onlyLinks||!downloadable||c.link)&&c.title.toLowerCase().includes(query.trim().toLowerCase()));
-  const visibleLinks=rows.map(c=>c.link).filter(Boolean);
-  const chosen=visibleLinks.filter(link=>selected.has(link.key));
+  const [batchSize,setBatchSize]=useState(5);
+  const [collecting,setCollecting]=useState(false);
+  const allRows=useMemo(()=>profileRows(view,creator.accountId,media),[view,creator.accountId,media]);
+  // Carry a checked card across a successful link lookup, then bind the choice to that exact link.
+  useEffect(()=>{
+    setSelected(old=>old.size ? new Map(allRows.filter(row=>isChosen(row,old)).map(row=>[row.key,row.link?.key])) : old);
+  },[allRows]);
+  const downloadable=allRows.filter(row=>row.link).length;
+  const savedCount=allRows.filter(row=>row.saved).length;
+  const pending=allRows.filter(row=>row.pending);
+  const previewCount=allRows.length-downloadable-savedCount-pending.length;
+  const keyword=query.trim().toLowerCase();
+  const rows=allRows.filter(row=>(!onlyLinks||!downloadable||row.link)&&row.title.toLowerCase().includes(keyword));
+  const checked=row=>isChosen(row,selected);
+  const visibleLinks=rows.filter(row=>row.link);
+  const visiblePending=rows.filter(row=>row.pending);
+  const chosen=visibleLinks.filter(checked).map(row=>row.link);
+  const requested=visiblePending.filter(checked);
+  const pendingCount=pending.filter(checked).length;
+  const hidden=selected.size-chosen.length-requested.length;
+  const firstCount=Math.min(batchSize,visiblePending.length,batchLimit-pendingCount+requested.length);
   const allChosen=chosen.length>0&&chosen.length===visibleLinks.length;
-  const locked=busy||submitting, candidate=view.status==='candidate';
-  const toggle=key=>setSelected(previous=>{const next=new Set(previous);if(next.has(key))next.delete(key);else next.add(key);return next;});
+  const locked=busy||submitting||collecting, candidate=view.status==='candidate';
+  const unconfirmed=!profileConfirmed(view);
+  function selectRows(group, count) {
+    const next = new Map(selected);
+    group.forEach((row,i)=>{ if(i<count) next.set(row.key,row.link?.key); else next.delete(row.key); });
+    setSelected(next);
+  }
+  async function collect() {
+    if(locked||!requested.length||requested.length>batchLimit)return;
+    setCollecting(true);
+    try { await read({collect:requested.map(row=>row.index)}); }
+    finally { setCollecting(false); }
+  }
   async function copyList() {
     try{
       const text=rows.map(({index,title,duration,link,saved})=>[index+1,clock(duration),title||'未填写标题',saved?'本地已有':'',link?.url||saved?.url].filter(Boolean).join('  ')).join('\n');
@@ -40,31 +95,56 @@ export default function WeChatProfilePanel({record,busy,submitting,setSubmitting
   }
   return <section className="panel wx-public" aria-label="微信主页作品">
     <div className="wx-public-head">
-      <div><h2>微信主页作品 {view.cards.length>0&&<small>已读取 {view.cards.length} 条 · 可勾选 {downloadable} 条{local.size>0&&<> · 本地已有 {local.size} 条</>}</small>}</h2>
-        <p>{creator.reason}</p></div>
+      <div><h2>微信主页作品 {view.cards.length>0&&<small>已读取 {view.cards.length} 条</small>}</h2>
+        {!view.cards.length&&!error&&<p>{creator.reason}</p>}</div>
       <div className="ai-actions">
-        {busy?<button className="button" onClick={stop}><Square size={15}/>停止读取</button>:<>
-          <button className="button primary" disabled={locked} onClick={()=>read({})}><RefreshCw size={15}/>{view.cards.length?'更新清单':'读取微信主页'}</button>
+        {busy||collecting?<button className="button" disabled={stopping} onClick={stop}><Square size={15}/>{stopping?'正在停止…':collecting?'停止获取':'停止读取'}</button>:<>
+          <button className={candidate?'button':'button primary'} disabled={locked} onClick={()=>read({})}><RefreshCw size={15}/>{view.cards.length?'更新清单':'读取微信主页'}</button>
           {view.cards.length>0&&view.cards.length<500&&<button className="button" disabled={locked} onClick={()=>read({more:true})}>读取更多</button>}
-          {candidate&&<button className="button" disabled={locked} onClick={()=>read({select:true})}>查看此主页的 {view.count} 条作品</button>}
-          <button className="button" disabled={locked} onClick={()=>read({connect:true})}>尝试完整采集</button>
+          {(candidate||view.status==='selected'&&unconfirmed)&&<button className="button primary" disabled={locked} onClick={()=>read({select:true})}>确认此主页，读取 {view.count||view.cards.length} 条作品</button>}
+
         </>}
+        {(busy||collecting)&&<button className="button" onClick={()=>safe('windowAction','close')}>退出程序</button>}
       </div>
     </div>
-    {viewNote&&<p role="status">{viewNote}</p>}
+    {(busy||collecting)&&<p className="wx-public-progress" role="status"><LoaderCircle size={15} className="spin"/>{stopping?'正在停止，已取得的链接会保留。':progress||(collecting?'正在逐条获取链接，请勿操作微信或剪贴板。':'正在读取微信主页…')}</p>}
+    {error&&<p className="wx-public-error" role="alert">{error}</p>}
+    {!locked&&!error&&viewNote&&<p className="wx-public-note" role="status">{viewNote}</p>}
     {!view.cards.length?<div className="wx-public-guide">
-      <p>在微信的「搜一搜」里找「{creator.name}」，点进博主头像，直到能看到作品网格。返回风沙会自动检查。</p>
+      {candidate?<p>微信已加载「{creator.name}」的 {view.count} 条作品。也可以在微信下滑到原视频，再点「读取微信主页」核对。</p>:<p>在电脑微信中点「{creator.name}」的头像或昵称，打开有多列视频封面的主页。保持微信展开，再切回风沙。找不到账号时，可用微信「搜一搜」搜索博主名。</p>}
       {record.wechatSeed?.title&&<p>原视频「{record.wechatSeed.title}」</p>}
-      <button className="text-button" onClick={settings}>视频号连接设置</button>
+      <button className="text-button" disabled={locked} onClick={async()=>{try{await navigator.clipboard.writeText(creator.name);notify('已复制博主名，可在微信中搜索');}catch{notify('复制失败，请手动输入博主名',true);}}}>复制博主名</button>
     </div>:<>
-      <p className="wx-public-tip">「读取更多」会向下滚动微信中的这个作者主页。仅带有分享链接的作品可以加入下载。{local.size>0&&'点「本地已有」定位文件。'}</p>
-      <div className="wx-public-bar">
-        <label><Search size={16}/><input type="search" placeholder="筛选作品标题" aria-label="筛选微信作品" value={query} onChange={e=>setQuery(e.target.value)}/></label>
-        {downloadable>0&&<button className="button" aria-pressed={onlyLinks} onClick={()=>setOnlyLinks(!onlyLinks)}>{onlyLinks?'显示全部作品':'只看可勾选'}</button>}
-        <button className="button" disabled={!rows.length} onClick={copyList}><Copy size={15}/>复制清单</button>
-        <button className="button" disabled={locked||!visibleLinks.length} onClick={()=>setSelected(new Set(allChosen?[]:visibleLinks.map(item=>item.key)))}>{allChosen?'取消选择':'全选可下载作品'}</button>
-        <button className="button primary" disabled={locked||!chosen.length} onClick={submit}><Download size={16}/>加入下载（{chosen.length}）</button>
+      <div className="wx-public-counts">
+        <span>可直接下载 <b>{downloadable}</b> 条</span>
+        <span>待取链接 <b>{pending.length}</b> 条</span>
+        <span>本地已有 <b>{savedCount}</b> 条</span>
+        {previewCount>0&&<span>仅预览 <b>{previewCount}</b> 条</span>}
       </div>
+      {view.status==='selected'&&!unconfirmed&&<p className="wx-public-note">正在使用你确认的「{creator.name}」主页。原视频尚未匹配，取链接时会逐条核对所选作品。</p>}
+      {unconfirmed?<p className="wx-public-tip">原分享尚未与这个主页匹配。请核对微信中的作者后点「确认此主页」，或滑到原视频后点「更新清单」。</p>:
+        pending.length>0&&<p className="wx-public-tip">请在电脑版微信中保持「{creator.name}」的主页打开。每次最多取 10 条，逐条使用微信的「分享 → 复制链接」，<strong>会覆盖剪贴板，不会发送消息。</strong> 核对后再点「加入下载」。</p>}
+      <div className="wx-public-bar">
+        <label><Search size={16}/><input type="search" placeholder="筛选作品标题" aria-label="筛选微信作品" disabled={locked} value={query} onChange={e=>setQuery(e.target.value)}/></label>
+        {downloadable>0&&<button className="button" disabled={locked} aria-pressed={onlyLinks} onClick={()=>setOnlyLinks(!onlyLinks)}>{onlyLinks?'显示全部作品':'只看可下载'}</button>}
+        <button className="button" disabled={locked||!rows.length} onClick={copyList}><Copy size={15}/>复制清单</button>
+        {selected.size>0&&<button className="text-button" disabled={locked} onClick={()=>setSelected(new Map())}>清空勾选</button>}
+      </div>
+      <div className="wx-public-actions">
+        {pending.length>0&&<div>
+          <select aria-label="待取链接数量" disabled={locked||!visiblePending.length} value={batchSize} onChange={e=>setBatchSize(Number(e.target.value))}>
+            {Array.from({length:batchLimit},(_,i)=><option key={i} value={i+1}>{i+1} 条</option>)}
+          </select>
+          <button className="button" title="勾选当前结果中靠前的待取链接作品" disabled={locked||!firstCount} onClick={()=>selectRows(visiblePending,firstCount)}>勾选前 {firstCount||batchSize} 条</button>
+          <button className={'button'+(!chosen.length?' primary':'')} disabled={locked||!requested.length} onClick={collect}><Link2 size={15}/>从微信获取链接（{requested.length}）</button>
+        </div>}
+        <div>
+          <button className="button" disabled={locked||!visibleLinks.length} onClick={()=>selectRows(visibleLinks,allChosen?0:visibleLinks.length)}>{allChosen?'取消全选可下载作品':'全选可下载作品'}</button>
+          <button className={'button'+(chosen.length||!pending.length?' primary':'')} disabled={locked||!chosen.length} onClick={submit}><Download size={16}/>加入下载（{chosen.length}）</button>
+        </div>
+      </div>
+      {hidden>0&&<p className="wx-public-filtered">另有 {hidden} 条勾选已隐藏。取链接和加入下载只处理当前筛选结果。</p>}
+      {pendingCount>=batchLimit&&<p className="wx-public-filtered">已勾选 10 条待取链接作品。取完这一批或取消部分勾选后可继续选择。</p>}
       <details className="wx-public-shares">
         <summary>补充分享链接</summary>
         <p>粘贴最多 30 条微信视频号分享链接。软件会核对作者和作品标题，跳过重复或无法唯一匹配的作品。</p>
@@ -72,17 +152,26 @@ export default function WeChatProfilePanel({record,busy,submitting,setSubmitting
         <button className="button" disabled={locked||!shares.trim()} onClick={async()=>{if(await read({shares}))setShares('');}}><Check size={15}/>识别并匹配</button>
       </details>
       <div className="wx-public-list">
-        {rows.map(({title,duration,pinned,index,link,saved})=>{
-          const Row=link?'label':'div';
-          return <Row className={'wx-public-row'+(link?' linked':'')} key={index}>
-          {link?<input type="checkbox" aria-label={'选择 '+title} disabled={locked} checked={selected.has(link.key)} onChange={()=>toggle(link.key)}/>:<span className="wx-public-index">{index+1}</span>}
+        {rows.map(row=>{
+          const {title,duration,pinned,index,link,saved,pending,key}=row;
+          const Row=key?'label':'div';
+          const active=Boolean(checked(row));
+          const disabled=locked||(pending&&!active&&pendingCount>=batchLimit);
+          return <Row className={'wx-public-row'+(link?' linked':pending?' pending':'')+(active?' checked':'')} key={key||index}>
+          {key?<input type="checkbox" aria-label={'选择 '+title} disabled={disabled} checked={active} onChange={()=>selectRows([row],active?0:1)}/>:<span className="wx-public-index">{index+1}</span>}
           <span>{pinned&&<small>置顶</small>}{title||'未填写标题'}</span>
           <time>{clock(duration)}</time>
           {saved?<button className="text-button" aria-label={'定位本地视频 '+title} title="在文件夹中显示" onClick={()=>safe('locateFile',saved.id)}>本地已有</button>:
-            <span className={link?'badge green':'wx-public-meta'}>{link?(index===view.original?'原分享':'已匹配'):'仅预览'}</span>}
+            <span className={link?'badge green':pending?'badge blue':'wx-public-meta'} title={!link&&!pending?'无法唯一核对作品，可尝试手动补充分享链接。':undefined}>{link?(index===view.original?'原分享':'已有链接'):pending?'待取链接':'仅预览'}</span>}
         </Row>;})}
         {!rows.length&&<p>没有匹配的作品，请调整关键词。</p>}
       </div>
     </>}
+    <details className="wx-public-legacy">
+      <summary>旧版微信连接选项</summary>
+      <p>新版微信直接读取主页即可。仅旧版网页需要连接采集服务，已读取的作品会保留。</p>
+      <button className="button" disabled={locked} onClick={()=>read({connect:true})}>检测旧版连接</button>
+      <button className="text-button" disabled={locked} onClick={settings}>视频号连接设置</button>
+    </details>
   </section>;
 }

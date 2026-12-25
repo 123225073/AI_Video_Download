@@ -69,9 +69,9 @@ test('连接显示在线但博主接口已失效，优先读取新版主页，�
  assert.equal(counts.leases,0);
  assert.equal(result.wechatView.status,'matched');
 });
-test('先识别再开微信，确认新版页面后自动转到作者主页，保留原分享且不再连接',async()=>{
+test('先识别旧页面，途中发现新版微信后自动转到作者主页，保留原分享且不再连接',async()=>{
  const {c,counts}=setup({ok:true,status:'not-found'});
- c.connection.windowHelper.inspect=async()=>({ok:true,status:'not-found'});
+ c.connection.windowHelper.inspect=async()=>({ok:true,status:'found'});
  c.connection.withConnection=async(signal,op,required,options)=>{
    counts.leases++;
    assert.equal(options?.allowProfile,true);
@@ -155,6 +155,9 @@ test('补充链接只保留真正匹配的条目，不接受不同账号、伪�
 });
 test('完整连接失败或返回其他作者后保留原有作品。仅核对通过后才进入原采集流程',async()=>{
  const {c}=setup();const r=await c.identify(source,{desktop:true});
+ // 经典采集接口已经就绪时，仍能主动切换完整连接。
+ c.connection.online=async()=>true;
+ c.connection.adapterReady=async()=>true;
  c.wechatCreators.identifyProfile=async()=>{throw Error('暂未连接')};
  await assert.rejects(c.readWechatView(r.id,{connect:true}),/暂未连接/);
  c.wechatCreators.identifyProfile=async()=>({id:'other@finder',platform:'视频号',supported:true});

@@ -1,10 +1,12 @@
+import {profileConfirmed} from '../electron/wechat-profile-state.js';
+
 // The library already tracks whether the file exists and has its original
 // size. Keep these matches local to the UI, separate from the download queue.
 const normalize = value => String(value || '').normalize('NFC').replace(/\s+/gu,' ').trim();
 
 export function profileMedia(view,accountId,media=[]) {
   const result=new Map();
-  if(!accountId||!view?.creatorId||!['matched','verified'].includes(view.status))return result;
+  if(!accountId||!view?.creatorId||!profileConfirmed(view))return result;
   const byTitle=new Map(),suppressed=new Set();
   const links=new Map((view.positions ?? []).map((index,i)=>[index,view.links?.[i]]));
   view.cards.forEach(({title,duration},index)=>{
@@ -22,6 +24,7 @@ export function profileMedia(view,accountId,media=[]) {
     const candidates=byTitle.get(title)?.filter(c=>Math.abs(c.duration-item.duration)<=2);
     if(candidates?.length!==1)continue;
     const {index}=candidates[0],link=links.get(index);
+    if(view.status==='selected'&&!link&&item.creatorId!==view.creatorId)continue;
     if(link&&link.key!==item.key&&link.url!==item.url)continue;
     if(result.has(index))suppressed.add(index);
     result.set(index,{id:item.id,url:item.url});

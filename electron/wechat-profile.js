@@ -33,6 +33,7 @@ export function matchShare(view, item) {
 
 export function profileView(raw, item, previous = null, select = false) {
   const empty = {cards:[],links:[],positions:[],original:-1};
+  if (raw?.ok && ['feed','minimized'].includes(raw.status) && raw.matched===0) return {...empty,status:raw.status};
   if (raw?.status === 'ambiguous') return {...empty,status:'ambiguous'};
   if (!raw?.ok || raw.status !== 'profile' || raw.matched !== 1 || !finderId(raw.creatorId) ||
       !Array.isArray(raw.cards) || raw.cards.length > 500 || !item?.author) return {...empty,status:'unavailable'};
@@ -51,6 +52,7 @@ export function profileView(raw, item, previous = null, select = false) {
   // nickname or title into the original video's verified creator ID.
   view.status = expected ? 'verified' : original >= 0 ? 'matched' : 'selected';
   view.selected = selected;
+  if (selected && (select || previous.confirmedProfileId === raw.creatorId)) view.confirmedProfileId = raw.creatorId;
   view.original = original;
   return relinkProfile(view,item,previous?.links);
 }
@@ -65,11 +67,13 @@ export function relinkProfile(view,item,priorLinks=[]) {
 }
 
 export function profileHint(status,name) {
+  if (status === 'feed') return '微信打开的是单条视频或作品预览。请点「'+name+'」的头像或昵称，看到博主介绍和作品网格后切回风沙。';
+  if (status === 'minimized') return '微信窗口已最小化。请展开微信，停留在「'+name+'」的作品网格，再回到风沙。';
   if (status === 'ambiguous') return '微信中打开了多个同名主页。只保留目标博主的主页后再读取。';
   if (status === 'mismatch') return '打开的主页与原作者标识不同，已停止读取。请核对微信中的博主。';
-  if (status === 'candidate') return '找到了同名主页，当前已加载的作品中还无法唯一匹配原视频。请在微信中下滑到原作品，或核对后单独查看该主页。';
-  if (status === 'matched') return '微信公开主页中有一条作品与分享标题一致。原分享未返回作者 ID，下载只使用已解析的分享链接。';
+  if (status === 'candidate') return '已读到同名主页，当前清单未能唯一匹配原视频。请核对微信中的头像和名称，确认后可直接选择该主页的作品。';
+  if (status === 'matched') return '已通过作者名称和原视频完整标题匹配微信主页。可勾选作品获取分享链接，核对后加入下载。';
   if (status === 'verified') return '微信主页与原分享的作者 ID 一致。';
   if (status === 'selected') return '正在查看你选择的微信主页，原分享与该主页的归属尚未核实。';
-  return '已识别新版微信。请在电脑微信中打开「'+name+'」的视频号主页，回到这里即可读取。仅打开推荐页或播放视频无法取得博主列表，无需重启微信。';
+  return '暂未读到「'+name+'」的作品。请展开电脑微信中的博主主页，等作品网格显示后点「读取微信主页」。无需重启微信。';
 }

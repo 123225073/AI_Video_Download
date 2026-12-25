@@ -35,6 +35,7 @@ test('作者页微信连接：真实 React 离线交互', { timeout: 120000 }, a
       async function perform(method,...args){
         if(!window.apiNames.includes(method))throw Error('Not exported by preload: '+method);
         window.calls.push({method,args});
+        if(method==='windowAction')return true;
         if(method==='collectorOpenPage')return {attempted:true};
         if(method==='collectorStatus'){
           if(window.holdProbe)await new Promise(resolve=>window.releaseProbe=resolve);
@@ -222,6 +223,20 @@ test('作者页微信连接：真实 React 离线交互', { timeout: 120000 }, a
     assert.equal(await button('继续读取').count(),0);
     assert.doesNotMatch(await page.locator('#root').innerText(),/博主已确认/);
     assert.match(await page.locator('#root').innerText(),/身份待确认/);
+  });
+  await t.test('连接检测卡住时仍可直接请求退出，或单独停止博主任务',async()=>{
+    await mount({identifying:true,record:null,connection:waiting});
+    await page.evaluate(()=>window.holdProbe=true);
+    await button('立即检测').click();await waitCalls(1);
+    const prompt=page.getByRole('dialog');
+    const exit=prompt.getByRole('button',{name:'退出程序',exact:true});
+    assert.equal(await exit.count(),1);
+    await exit.click();
+    assert.deepEqual((await calls()).at(-1),{method:'windowAction',args:['close']});
+    assert.equal(await button('停止并保留已有结果').isEnabled(),true);
+    await button('停止并保留已有结果').click();await waitCalls(3);
+    assert.equal((await calls()).at(-1).method,'creatorCancel');
+    await page.evaluate(()=>window.releaseProbe());
   });
   await t.test('弹窗键盘焦点不逃到后台，窄窗口步骤及按钮完整可操作',async()=>{
     await page.setViewportSize({width:390,height:700});

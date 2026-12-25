@@ -46,6 +46,7 @@ export class Engine {
     return args;
   }
   async parse(url, { limit = 30, signal, allowCollector = true, sourceItem, quiet = false, agentSession } = {}) {
+    signal?.throwIfAborted();
     validSource(url);
     const platform = platformOf(url);
     if (agentSession?.state === 'pending') throw Error('AGENT_LOGIN_PENDING');
@@ -56,6 +57,7 @@ export class Engine {
     const account = guest ? null : this.accounts?.active(platform);
     if (platform === '抖音' && this.douyinBrowser) {
       const data = await this.douyinInfo(url, account?.id, signal, agentSession);
+      signal?.throwIfAborted();
       if (!sameVideoSession(this.accounts, agentSession)) throw Error('AGENT_ACCOUNT_CHANGED');
       if (!agentSession || agentSession.state === 'saved') this.accounts?.markVerified(platform, account?.id);
       return { url, platform, title: data.title, total: 1, complete: true, items: [this.item(data, data.webpage_url, platform)], accountId: account?.id || null };
@@ -75,9 +77,11 @@ export class Engine {
       if(collected)throw new Error('请在设置启用视频号采集连接，搜索作品使用该连接取得原素材');
       if (!account?.lastSync) throw new Error('WECHAT_LOGIN_REQUIRED');
       const result = await this.wechat.resolve(url, account.id, signal);
+      signal?.throwIfAborted();
       return { url, platform, title: result.info.title, total: 1, complete: true, items: [this.item(result.info, url, platform)] };
     }
     const args = await this.arguments(platform, account?.id, agentSession);
+    signal?.throwIfAborted();
     args.push('--dump-single-json', '--skip-download', '--flat-playlist', '--playlist-end', String(limit), '--', url);
     let data, metadataOnly = false;
     try { data = JSON.parse(await command(path.join(this.bin, 'yt-dlp.exe'), args, { signal })); }
@@ -93,6 +97,7 @@ export class Engine {
       if (data.pages?.length > 1 && !new URL(url).searchParams.has('p')) data.entries = data.pages.slice(0, limit).map(page => ({ ...data, pages: undefined, webpage_url: `https://www.bilibili.com/video/${data.id}?p=${page.page}`, title: `${data.title} · ${page.part}`, duration: page.duration }));
     }
     if (!sameVideoSession(this.accounts, agentSession)) throw Error('AGENT_ACCOUNT_CHANGED');
+    signal?.throwIfAborted();
     // A public extraction without session data says nothing about the login.
     if (args.includes('--cookies') && !metadataOnly) this.accounts?.markVerified(platform, account?.id, undefined, agentSession);
     const entries = data.entries ? data.entries.filter(Boolean) : [data];

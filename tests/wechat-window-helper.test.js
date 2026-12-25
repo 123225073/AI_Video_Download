@@ -32,6 +32,19 @@ test('微信内嵌视频号不当作旧版可刷新页面，识别新版不导�
  const w=helper({ok:true,status:'liteapp',matched:0,refreshAttempted:false,refreshed:false,unknown:'NEVER_EXPORT'});
  const result=await w.inspect();assert.equal(result.status,'liteapp');assert.equal(result.refreshed,false);assert.equal(result.unknown,undefined);
 });
+test('只读主页区分最小化与单条播放页，不输出界面或分享参数',async()=>{
+ const {profileView,profileHint}=await import('../electron/wechat-profile.js');
+ for(const [status,pattern] of [['feed',/头像/],['minimized',/最小化/]]){
+   const response=await helper({ok:true,status,matched:0,secret:'private'}).profile('测试博主');
+   assert.equal(response.status,status);
+   assert.equal(response.secret,undefined);
+   const view=profileView(response,{author:'测试博主'});
+   assert.equal(view.status,status);
+   assert.equal(view.cards.length,0);
+   assert.match(profileHint(view.status,'测试博主'),pattern);
+ }
+});
+
 test('只读主页仅接受给定作者的官方公开资料，屏蔽页面参数并拒绝歧义或无效 ID',async()=>{
  const profile={ok:true,action:'profile',matched:1,status:'profile',name:'示例',creatorId:'wx_example@finder',cards:['封面 01:21 推荐 99 标题'],secret:'NEVER_EXPORT'};
  let input,args;const w=new WeChatWindowHelper('fixture-bin',{platform:'win32',exists:()=>true,execute:(_,a,o,done)=>{args=a;return {stdin:{on(){},end(value){input=value;done(null,JSON.stringify(profile));}}};}});

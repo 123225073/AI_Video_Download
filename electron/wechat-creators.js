@@ -102,6 +102,7 @@ export class WeChatCreators {
   }
   async identify(source, item, signal) {
     const data = await this.request('/api/channels/feed/profile', { url: source }, signal);
+    signal?.throwIfAborted();
     if (data.object) this.remember(data.object);
     const author = identity(data.object?.contact || data.contact || data.authorInfo || data.authorinfo);
     const objectId = data.object?.id;
