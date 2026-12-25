@@ -1,13 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Copy, Download, RefreshCw, Search, Square } from 'lucide-react';
 import { enqueueInChunks } from './batch.js';
+import { normalizeProfile } from '../electron/wechat-profile-state.js';
 import { profileMedia } from './wechatProfileMedia.js';
 import './WeChatProfilePanel.css';
 
 const clock = seconds => [Math.floor(seconds/60), seconds%60].map(n=>String(n).padStart(2,'0')).join(':');
 
 export default function WeChatProfilePanel({record,busy,submitting,setSubmitting,read,stop,settings,perform,notify,done,media,safe}) {
-  const {wechatView:view,creator,viewNote}=record;
+  const {creator,viewNote}=record;
+  const view=useMemo(()=>normalizeProfile(record.wechatView),[record.wechatView]);
   const [query,setQuery]=useState(''),[selected,setSelected]=useState(new Set()),[shares,setShares]=useState('');
   const [onlyLinks,setOnlyLinks]=useState(false);
   const local=useMemo(()=>profileMedia(view,creator.accountId,media),[view,creator.accountId,media]);

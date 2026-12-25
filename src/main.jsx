@@ -15,6 +15,7 @@ const CreatorPage = React.lazy(() => import('./CreatorPage.jsx'));
 const ContentPage = React.lazy(() => import('./ContentPage.jsx'));
 const ArticlePage = React.lazy(() => import('./ArticlePage.jsx'));
 import { enqueueInChunks, concurrencyLabel } from './batch.js';
+import { UpdateNotice } from './AppUpdate.jsx';
 const SettingsPage = React.lazy(() => import('./SettingsPage.jsx'));
 const TranscriptionPage = React.lazy(() => import('./TranscriptionPage.jsx'));
 import Thumb from './Thumbnail.jsx';
@@ -359,6 +360,7 @@ function App() {
         </div>
       </div>
 
+      <UpdateNotice />
       <div className="body">
         <Sidebar
           page={page}
@@ -1604,7 +1606,6 @@ function Preferences({ state, perform, safe, notify, accounts, section }) {
 
           <section className="panel settings-card">
             <h2>应用设置</h2>
-            <p className="hint">当前版本 · {state.version}</p>
             <label className="setting-row">
               <span>开机启动<small>仅安装版生效</small></span>
               <input className="switch" aria-label="开机启动" type="checkbox" checked={draft.autoStart} onChange={e => update('autoStart', e.target.checked)} />

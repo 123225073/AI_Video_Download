@@ -6,7 +6,7 @@ export function profileMedia(view,accountId,media=[]) {
   const result=new Map();
   if(!accountId||!view?.creatorId||!['matched','verified'].includes(view.status))return result;
   const byTitle=new Map(),suppressed=new Set();
-  const links=new Map(view.positions.map((index,i)=>[index,view.links[i]]));
+  const links=new Map((view.positions ?? []).map((index,i)=>[index,view.links?.[i]]));
   view.cards.forEach(({title,duration},index)=>{
     if(!title)return;
     if(!byTitle.has(title))byTitle.set(title,[]);

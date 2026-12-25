@@ -32,7 +32,7 @@ export function matchShare(view, item) {
 }
 
 export function profileView(raw, item, previous = null, select = false) {
-  const empty = {cards:[],links:[],original:-1};
+  const empty = {cards:[],links:[],positions:[],original:-1};
   if (raw?.status === 'ambiguous') return {...empty,status:'ambiguous'};
   if (!raw?.ok || raw.status !== 'profile' || raw.matched !== 1 || !finderId(raw.creatorId) ||
       !Array.isArray(raw.cards) || raw.cards.length > 500 || !item?.author) return {...empty,status:'unavailable'};

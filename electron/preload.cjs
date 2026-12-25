@@ -1,6 +1,16 @@
 const { contextBridge, ipcRenderer } = require('electron');
+window.addEventListener('input', e => {
+  if (e.isTrusted) ipcRenderer.send('fengsha:editing');
+}, true);
 const invoke = (name) => (...args) => ipcRenderer.invoke(`fengsha:${name}`, ...args);
 contextBridge.exposeInMainWorld('fengsha', {
+  updateStatus: invoke('update-status'), updateCheck: invoke('update-check'),
+  updateInstall: invoke('update-install'), updateCancel: invoke('update-cancel'),
+  onUpdateChanged(callback) {
+    const listener = (_, state) => callback(state);
+    ipcRenderer.on('fengsha:update-changed', listener);
+    return () => ipcRenderer.removeListener('fengsha:update-changed', listener);
+  },
   articlesRead:invoke('articles-read'),articlesOpen:invoke('articles-open'),
   articlesIdentifyAuthor:invoke('articles-identify-author'),articlesAuthorize:invoke('articles-authorize'),
   articlesStart:invoke('articles-start'),articlesMore:invoke('articles-more'),articlesCollect:invoke('articles-collect'),articlesCancel:invoke('articles-cancel'),articlesShow:invoke('articles-show'),articlesGet:invoke('articles-get'),articlesFolder:invoke('articles-folder'),

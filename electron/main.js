@@ -4,6 +4,9 @@ import nodeNet from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, ipcMain, dialog, shell, clipboard, protocol, net, safeStorage, session } from 'electron';
 import { Store } from './store.js';
+import { createUpdater } from './app-update.js';
+import { createUpdateFetch } from './update-source.js';
+import { prepareInstall, backupDatabases, unsafeLocation } from './install-update.js';
 import { Engine } from './engine.js';
 import { Queue, reusableMediaSize } from './queue.js';
 import { AccountManager } from './accounts.js';
@@ -172,6 +175,74 @@ else {
     }, 1200).unref();
   });
   const entry = path.join(root, 'dist', 'index.html');
+  // The update IPC is only for our own top-level window. Never expose installs via CLI.
+  const updateDirectory = path.join(app.getPath('userData'),'应用更新');
+  const standardProfile = () => dataArg < 0 || storage.dataDirectory.toLowerCase() ===
+    storagePaths({packaged:true,executable:app.getPath('exe'),sourceRoot:root,videosDirectory:app.getPath('videos')}).dataDirectory.toLowerCase();
+  const updateTest = testMode ? { check: async () => null } : null;
+  let editRevision = 0, requestedRevision = 0;
+  ipcMain.on('fengsha:editing', event => {
+    if (event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame) editRevision++;
+  });
+  function installationBlock() {
+    if (closing || quitting || closePromptOpen || !backendReady || storageNotice())
+      return '请先确认资料已保存，再点安装并重启。';
+    if (requestedRevision !== editRevision)
+      return '下载期间有新的编辑，请保存后再点安装并重启。';
+    if (workInProgress() || queue.tasks().some(task => ['queued','retry-wait'].includes(task.status)) ||
+        agentServer?.active || accounts.loginWatches.size || accounts.externalOpening.size || accounts.loginChecks.size ||
+        BrowserWindow.getAllWindows().some(w => w !== win && !w.isDestroyed() && w.isVisible()))
+      return '请等任务结束并关闭登录或预览窗口，再点安装并重启。';
+    return '';
+  }
+  const updater = createUpdater({
+    currentVersion:app.getVersion(), directory:updateDirectory, fetch:createUpdateFetch(net),
+    ...(testMode ? { check:(...args) => updateTest.check(...args) } : {}),
+    notify:state => { if (!win.isDestroyed()) win.webContents.send('fengsha:update-changed', state); },
+    blocked:installationBlock,
+    async install(file, release) {
+      if (unsafeLocation(app.getPath('exe'),storage.dataDirectory,store))
+        return '程序目录内有资料或下载路径，请先移出并修改下载设置，再安装。';
+      try { await accounts.flushAll(true); }
+      catch { return '登录信息尚未保存，请检查磁盘空间和目录权限后重试。'; }
+      const commit = await prepareInstall(file,release,app.getPath('exe'));
+      const waiting = installationBlock();
+      if (waiting) return waiting;
+      if (!canSaveBeforeExit()) return '资料尚未保存，请检查磁盘空间和目录权限。';
+      backupDatabases(app.getPath('userData'),app.getVersion());
+      await shutdown(commit);
+    }
+  });
+  for (const method of ['status','check','install','cancel']) {
+    ipcMain.handle('fengsha:update-' + method, async event => {
+      await initialized.promise;
+      if (closing || quitting || win.isDestroyed() || event.sender !== win.webContents ||
+          event.senderFrame !== win.webContents.mainFrame) return {ok:false,error:'当前无法更新'};
+      if (method === 'install') {
+        if (!app.isPackaged || !standardProfile() || !win.isVisible())
+          return {ok:false,error:'请从桌面快捷方式启动已安装的正式版再更新。'};
+        if (!['available','ready','error'].includes(updater.status().phase)) return {ok:true,value:updater.status()};
+        if (editRevision) {
+          const decision = await dialog.showMessageBox(win, {type:'question', buttons:['返回检查','已保存，继续更新'],
+            defaultId:0, cancelId:0, message:'本次使用期间有编辑操作，已保存所需内容吗？',
+            detail:'安装会关闭并重新打开软件，未保存的编辑会丢失。'});
+          if (decision.response !== 1 || closing || quitting) return {ok:true,value:updater.status()};
+        }
+        requestedRevision = editRevision;
+      }
+      return {ok:true,value:await updater[method]()};
+    });
+  }
+  win.once('show', () => {
+    if (!app.isPackaged || !standardProfile()) return;
+    updater.onVisible();
+    const failure = path.join(updateDirectory,'last-failure.txt');
+    if (fs.existsSync(failure)) {
+      try { fs.unlinkSync(failure); } catch { /* retry on next launch */ }
+      void dialog.showMessageBox(win,{type:'warning',message:'上次更新未完成',
+        detail:'请检查磁盘空间和安装权限，在设置中重新检查更新。'});
+    }
+  });
   const renderer = win.loadFile(entry).catch(error => error);
   // A load can succeed even when a transient read failure left the HTML or
   // JS bundle unusable. Never reload after the UI has requested its state.
@@ -503,10 +574,11 @@ else {
     if (!win.isDestroyed()) win.destroy();
     app.quit();
   }
-  async function shutdown() {
+  async function shutdown(commitUpdate) {
     if (exitWaitingForSave) return finishExit();
     if (closing || quitting || !canSaveBeforeExit()) return;
     closing = true;
+    updater.close();
     accounts.stopLoginWatches();
     parseController?.abort();
     clearTimeout(changedTimer);
@@ -520,6 +592,10 @@ else {
     }
     try { await accounts.flushAll(); }
     catch { console.warn('风沙退出时无法保存全部登录会话'); }
+    if (commitUpdate && canSaveBeforeExit()) {
+      try { commitUpdate(); }
+      catch { await dialog.showMessageBox(win, {type:'error',message:'更新未启动，请重新打开软件再试。'}); }
+    }
     finishExit();
   }
   win.on('close', async e => {
@@ -544,7 +620,7 @@ else {
     e.preventDefault();
     void shutdown();
   });
-  if (testMode) globalThis.fengshaTest = { articles, articleStore, videoWorkflow, store, queue, engine, creators, userSearch, contentSearch, contentStudio, contentPublisher, comments, contacts, voice, accounts, ai, transcriptions, wechatCreators, collectorConnection, snapshot, win };
+  if (testMode) globalThis.fengshaTest = { updater, updateTest, articles, articleStore, videoWorkflow, store, queue, engine, creators, userSearch, contentSearch, contentStudio, contentPublisher, comments, contacts, voice, accounts, ai, transcriptions, wechatCreators, collectorConnection, snapshot, win };
   const agentBusy = type => type === 'parse' ? Boolean(voice.active || parseProgress || userSearch.active || contentSearch.active || (contentStudio.active||contentStudio.remixController||comments.active||contacts.active)) : Boolean(workInProgress() || [userSearch.browser.window,contentSearch.browser.window,contentStudio.browser.window,comments.browser.window,contacts.browser.window,contentPublisher.window].some(w=>w&&!w.isDestroyed()) || queue.tasks().some(t => ['queued', 'retry-wait'].includes(t.status)) || (agentServer?.active || 0) > 1);
   const loadError = await renderer;
   if (loadError) await win.loadFile(entry);

@@ -271,7 +271,13 @@ export class AccountManager {
       } catch { if(a.loginBackend==='external-chrome')this.save({...a,internalSession:{...a.internalSession,lastSync:null,lastVerified:null,status:'需要重新登录',message:'原内置下载会话无法恢复，可在高级兼容入口重新登录'}});else this.save({ ...a, status: '需要重新登录', message: '本机会话无法恢复，请重新登录' }); }
     }
   }
-  async flushAll() { for (const timer of this.timers.values()) clearTimeout(timer); await Promise.all(this.list().filter(a => a.lastSync).map(a => this.persist(a.id).catch(() => {}))); }
+  async flushAll(strict = false) {
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    await Promise.all(this.list().filter(a => a.lastSync).map(a => {
+      const write = this.persist(a.id);
+      return strict ? write : write.catch(() => {});
+    }));
+  }
   async importCookies(id, file) {
     const a = this.account(id); if (a.pendingYoutubeBrowser) throw Error('请先完成或取消本次 YouTube 登录。'); if (fs.statSync(file).size > 1024 * 1024) throw new Error('Cookie 文件过大，请仅导出选定平台');
     const cookies = parseCookieFile(fs.readFileSync(file, 'utf8'), a.platform); const s = this.getSession(id);

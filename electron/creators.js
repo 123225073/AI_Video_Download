@@ -7,6 +7,7 @@ import { platformOf, validSource, classifyError, safeLog, linksFromText } from '
 import { thumbnailUrl } from './thumbnail.js';
 import { creatorLoginPrompt, creatorLoginError } from './creator-login.js';
 import { wechatCreatorId, requireWechatIdentity } from './wechat-creators.js';
+import { restoreProfile } from './wechat-profile-state.js';
 import { matchShare, profileHint, profileView, relinkProfile } from './wechat-profile.js';
 
 export const missingBiliMetadata = item => item.available !== false && (!item.title || item.title === '待获取标题' || !thumbnailUrl(item.thumbnail) || !item.duration || !item.publishedAt);
@@ -122,7 +123,7 @@ export class Creators {
     return null;
   }
   async readWechatView(id,{select=false,connect=false,shares='',automatic=false,more=false,restore=false}={}) {
-    const record=this.store.get('creator',id);
+    const record=restoreProfile(this.store.get('creator',id));
     if(record?.creator?.platform!=='视频号'||!record.wechatView||!record.wechatSeed) throw Error('请重新识别视频号原链接');
     if(record.creator.supported&&!(restore===true&&record.previewCreator&&!record.items.length&&!record.scanned&&!record.collectorPending?.length))throw Error('已保留完整采集结果，请重新识别视频号原链接');
     return this.exclusive(async signal=>{
@@ -299,7 +300,7 @@ export class Creators {
       this.store.put('creator', record.id, record); this.store.put('meta', 'lastCreator', { id: record.id }); this.store.flush(); return record;
     }, '正在从原链接识别博主');
   }
-  last() { const id = this.store.get('meta', 'lastCreator')?.id; const r = id ? this.store.get('creator', id) : null; if (!r) return null; return { ...r, recoveryAvailable: !r.items.length && Boolean(this.previous(r)), ...(r.status === 'reading' ? { status: 'interrupted', message: '上次读取被中断，可继续读取已保存清单' } : {}) }; }
+  last() { const id = this.store.get('meta', 'lastCreator')?.id; const r = id ? restoreProfile(this.store.get('creator', id)) : null; if (!r) return null; return { ...r, recoveryAvailable: !r.items.length && Boolean(this.previous(r)), ...(r.status === 'reading' ? { status: 'interrupted', message: '上次读取被中断，可继续读取已保存清单' } : {}) }; }
   clearHistory() {
     if (this.active) throw new Error('请先停止当前博主识别或读取，再清除历史');
     const db = this.store.db; let count;

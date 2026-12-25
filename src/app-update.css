@@ -1,0 +1,87 @@
+.app-update-notice,
+.app-update-row,
+.app-update-actions,
+.app-update-status,
+.app-update-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.app-update-notice {
+  flex: none;
+  min-height: 44px;
+  justify-content: center;
+  padding: 6px 16px;
+  font-size: 12px;
+  color: var(--brand-ink);
+  background: var(--brand-soft);
+  border-bottom: 1px solid var(--brand-border);
+}
+
+/* The settings panel already contains all update controls. */
+.settings-mode:has(.app-update-panel) .app-update-notice { display: none; }
+.app-update-notice > :is(svg, strong, button, .app-update-tip) { flex: none; }
+.app-update-notice strong { font-size: 13px; }
+.app-update-notice .app-update-tip { color: var(--ink-secondary); }
+.app-update-notice .app-update-detail {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.application .app-update-notice .button {
+  min-height: 30px;
+  font-size: 12px;
+  padding: 5px 11px;
+  border-radius: var(--radius-sm);
+}
+.app-update-notice[data-phase="error"] {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+}
+
+.app-update-row { justify-content: space-between; flex-wrap: wrap; }
+.app-update-panel { font-size: 13px; overflow-wrap: anywhere; }
+.app-update-panel .app-update-row h2 { margin: 0 0 4px; }
+.app-update-panel .app-update-actions { flex-wrap: wrap; }
+.app-update-status {
+  gap: 7px;
+  flex-wrap: wrap;
+  margin: 14px 0 6px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--brand-ink);
+}
+.app-update-status span { margin-left: auto; color: var(--muted); font-size: 12px; }
+.app-update-panel[data-phase="error"] :is(.app-update-status, .app-update-message) { color: var(--amber); }
+.app-update-panel .app-update-tip,
+.app-update-message { color: var(--ink-secondary); margin-bottom: 4px; }
+.app-update-panel .app-update-progress { margin: 10px 0; }
+.app-update-notice .app-update-progress { width: min(38vw, 460px); }
+.app-update-progress {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--ink-secondary);
+}
+.app-update-progress progress {
+  flex: 1;
+  min-width: 0;
+  height: 6px;
+  border-radius: 6px;
+  overflow: hidden;
+  accent-color: var(--brand);
+}
+.app-update-progress progress::-webkit-progress-bar { background: var(--border); }
+.app-update-progress progress::-webkit-progress-value { background: var(--brand); }
+.app-update-notes { margin-top: 10px; }
+.app-update-notes summary { color: var(--brand); cursor: pointer; width: fit-content; }
+.app-update-notes p {
+  margin-top: 8px;
+  padding: 12px;
+  white-space: pre-wrap;
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  border-radius: var(--radius-md);
+}

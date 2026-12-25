@@ -15,6 +15,9 @@ fs.writeFileSync('bin/collector/collector-content.js',contentSource);
 // can fail with a machine's compiler response configuration; do not alter it.
 if(process.platform==='win32') {
   const compiler=path.join(process.env.SystemRoot || 'C:\\Windows','Microsoft.NET','Framework64','v4.0.30319','csc.exe');
+  execFileSync(compiler,['/noconfig','/nologo','/target:winexe','/r:System.dll',
+    `/out:${path.resolve('bin/collector/update-installer.exe')}`,path.resolve('electron/update-installer.cs')],
+    {windowsHide:true,stdio:'inherit'});
   execFileSync(compiler,['/noconfig','/nologo','/target:library','/r:System.dll',`/out:${path.resolve('bin/collector/collector-native.dll')}`,path.resolve('electron/collector-native.cs')],{windowsHide:true,stdio:'inherit'});
 }
 if(!fs.existsSync('bin/collector/collector-native.dll'))throw new Error('Missing Windows collector interop assembly');
